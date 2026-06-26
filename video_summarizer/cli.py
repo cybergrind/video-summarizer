@@ -1,6 +1,7 @@
 """Command-line entry point: parse args and orchestrate the pipeline."""
 
 import argparse
+import logging
 import sys
 from pathlib import Path
 
@@ -30,8 +31,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         '--whisper-device',
-        default='auto',
-        help='whisper device: auto|cpu|cuda (default: auto)',
+        default='cuda',
+        help='whisper device: auto|cpu|cuda (default: cuda)',
     )
     parser.add_argument(
         '--cookies-from-browser',
@@ -51,6 +52,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s', datefmt='%H:%M:%S'
+    )
 
     artifact = process(
         args.url,

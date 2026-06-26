@@ -45,6 +45,15 @@ def test_list_videos_returns_summarized(out_root: Path):
     assert videos[0]['date']  # some human/ISO date string
 
 
+def test_title_prefers_meta_json(out_root: Path):
+    run_dir = _make_summary(out_root, 'vid', 'Title From Generated HTML')
+    (run_dir / 'meta.json').write_text('{"title": "Real YouTube Title"}')
+    client = TestClient(create_app(out_root))
+
+    videos = client.get('/api/videos').json()
+    assert videos[0]['title'] == 'Real YouTube Title'
+
+
 def test_list_skips_unsummarized_dirs(out_root: Path):
     # a run dir that only has audio, no summary yet, must not appear
     (out_root / 'pending').mkdir(parents=True)

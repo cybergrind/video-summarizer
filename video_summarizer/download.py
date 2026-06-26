@@ -1,12 +1,17 @@
 """Download stage: wrap yt-dlp to extract audio, authenticating via browser cookies."""
 
+import json
+import logging
 from pathlib import Path
 
 from video_summarizer._run import run
 
 
+log = logging.getLogger(__name__)
+
 AUDIO_FORMAT = 'mp3'
 AUDIO_NAME = f'audio.{AUDIO_FORMAT}'
+META_NAME = 'meta.json'
 
 # Default Brave user-data dir on Linux; yt-dlp reads cookies from its Default profile.
 DEFAULT_BRAVE_DIR = Path.home() / '.config' / 'BraveSoftware' / 'Brave-Browser'
@@ -27,9 +32,12 @@ def _base_args(cookies_from_browser: str) -> list[str]:
     ]
 
 
-def _video_id(url: str, cookies_from_browser: str) -> str:
-    cmd = [*_base_args(cookies_from_browser), '--skip-download', '--print', 'id', url]
-    return run(cmd).stdout.strip()
+def _probe(url: str, cookies_from_browser: str) -> tuple[str, str]:
+    """Return (video_id, title) from yt-dlp metadata, without downloading."""
+    cmd = [*_base_args(cookies_from_browser), '--skip-download', '--print', '%(id)s\t%(title)s', url]
+    out = run(cmd).stdout.strip()
+    video_id, _, title = out.partition('\t')
+    return video_id, title or video_id
 
 
 def download_audio(
@@ -43,15 +51,20 @@ def download_audio(
     Uses yt-dlp with cookies from the browser, per the yt-dlp
     `--cookies-from-browser` spec (default: brave via the GNOME keyring). Skips
     work if the audio already exists, unless `force` is set. Accepts any URL
-    yt-dlp accepts.
+    yt-dlp accepts. Records the video title in meta.json for the web UI.
     """
-    run_dir = out_root / _video_id(url, cookies_from_browser)
+    log.info('Resolving %s', url)
+    video_id, title = _probe(url, cookies_from_browser)
+    run_dir = out_root / video_id
     run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / META_NAME).write_text(json.dumps({'id': video_id, 'title': title, 'url': url}, ensure_ascii=False))
     audio = run_dir / AUDIO_NAME
 
     if audio.exists() and not force:
+        log.info('Audio cached: %s', audio)
         return audio
 
+    log.info('Downloading audio for %r', title)
     cmd = [
         *_base_args(cookies_from_browser),
         '-x',
@@ -67,4 +80,5 @@ def download_audio(
 
     if not audio.exists():
         raise RuntimeError(f'yt-dlp finished but {audio} is missing')
+    log.info('Downloaded %s', audio)
     return audio

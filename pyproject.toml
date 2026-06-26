@@ -14,13 +14,12 @@ dependencies = [
   # Web UI to queue URLs and browse summaries.
   'fastapi',
   'uvicorn',
+  # GPU transcription is the default (--whisper-device cuda). These provide the
+  # CUDA 12 cuBLAS/cuDNN libs ctranslate2 needs; we add them to the loader path
+  # at runtime. Linux + NVIDIA only; CPU users can ignore them (--whisper-device cpu).
+  "nvidia-cublas-cu12; sys_platform == 'linux'",
+  "nvidia-cudnn-cu12; sys_platform == 'linux'",
 ]
-
-[project.optional-dependencies]
-# GPU transcription: `uv sync --extra cuda`, then `vsum ... --whisper-device cuda`.
-# Provides the CUDA 12 cuBLAS/cuDNN libs ctranslate2 needs (auto-added to the
-# loader path at runtime). Needs an NVIDIA GPU + driver.
-cuda = ['nvidia-cublas-cu12', 'nvidia-cudnn-cu12']
 
 [project.scripts]
 vsum = 'video_summarizer.cli:main'

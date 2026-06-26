@@ -32,19 +32,17 @@ URL ──▶ yt-dlp (download) ──▶ whisper (transcript) ──▶ claude 
 uv sync
 ```
 
-### GPU (optional)
+### GPU vs CPU
 
-Transcription runs on CPU by default. To use an NVIDIA GPU (much faster), install
-the `cuda` extra and pass `--whisper-device cuda`:
+Transcription runs on the **GPU by default** (`--whisper-device cuda`). The CUDA 12
+cuBLAS/cuDNN libraries whisper needs are installed by `uv sync` (Linux) and added
+to the loader path automatically — no extra setup. Requires an NVIDIA GPU + driver.
+
+No GPU? Fall back to CPU:
 
 ```bash
-uv sync --extra cuda
-uv run vsum '<url>' --whisper-device cuda
+uv run vsum '<url>' --whisper-device cpu
 ```
-
-The extra bundles the CUDA 12 cuBLAS/cuDNN libraries whisper needs; they're added
-to the loader path automatically at runtime. Requires an NVIDIA GPU + driver. If
-CUDA fails to initialize, fall back with `--whisper-device cpu`.
 
 ## Usage
 
@@ -72,7 +70,7 @@ uv run vsum <url> [options]
   --out DIR              output root (default: ./out)
   --whisper-model NAME   whisper model: tiny|base|small|medium|large (default: small)
   --whisper-cmd CMD      whisper CLI to invoke (default: whisper-ctranslate2)
-  --whisper-device DEV   auto|cpu|cuda (default: cpu)
+  --whisper-device DEV   auto|cpu|cuda (default: cuda)
   --transcript-only      stop after transcription (no summary)
   --force                ignore cached artifacts and re-run every stage
   --cookies-from-browser SPEC
@@ -99,13 +97,18 @@ Re-running is cheap: each stage skips work whose artifact already exists. Use
 A small FastAPI app to queue URLs and browse summaries:
 
 ```bash
-uv run vsum-web                 # serves on http://0.0.0.0:8101
+uv run vsum-web                         # serves on http://0.0.0.0:8101 (GPU by default)
+uv run vsum-web --whisper-device cpu    # CPU transcription
 uv run vsum-web --port 9000 --out ./out
 ```
 
 - **+** button — paste a video URL; it's queued and processed in the background.
-- The list shows already-summarized videos by date with their title; click one to
-  open its `summary.html`, or **✕** to delete it.
+- The list **auto-refreshes** (polls every few seconds), so a summary appears on
+  its own once processing finishes.
+- Each row shows the video's real title (from yt-dlp) and date; click to open its
+  `summary.html`, or **✕** to delete it.
+- Processing steps are logged to the server console; a failed job is logged with a
+  clear error instead of writing a broken summary.
 
 It reads/writes the same `out/<video-id>/` directory as the CLI.
 
