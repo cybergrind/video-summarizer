@@ -63,8 +63,8 @@ def test_list_skips_unsummarized_dirs(out_root: Path):
     assert client.get('/api/videos').json() == []
 
 
-def test_list_includes_pending_videos(out_root: Path):
-    # added (meta.json written) but summarization not done yet / failed
+def test_list_marks_failed_videos(out_root: Path):
+    # added (meta.json written) but summarization failed and nothing is running
     run_dir = out_root / 'failed'
     run_dir.mkdir(parents=True)
     (run_dir / 'meta.json').write_text('{"title": "Failed One", "url": "https://youtu.be/f"}')
@@ -72,8 +72,32 @@ def test_list_includes_pending_videos(out_root: Path):
 
     videos = client.get('/api/videos').json()
     assert len(videos) == 1
-    assert videos[0]['status'] == 'pending'
+    assert videos[0]['status'] == 'failed'
     assert videos[0]['title'] == 'Failed One'
+
+
+def test_list_marks_processing_videos(out_root: Path):
+    from video_summarizer.webapp import list_videos
+
+    run_dir = out_root / 'busy'
+    run_dir.mkdir(parents=True)
+    (run_dir / 'meta.json').write_text('{"title": "Busy", "url": "https://youtu.be/busy"}')
+
+    videos = list_videos(out_root, processing={'https://youtu.be/busy'})
+    assert videos[0]['status'] == 'processing'
+
+
+def test_invalid_summary_listed_as_pending(out_root: Path):
+    # a stale "Execution error" summary is not valid HTML -> pending (retryable)
+    run_dir = out_root / 'broken'
+    run_dir.mkdir(parents=True)
+    (run_dir / 'summary.html').write_text('Execution error')
+    (run_dir / 'meta.json').write_text('{"title": "Broken One", "url": "https://youtu.be/b"}')
+    client = TestClient(create_app(out_root))
+
+    videos = client.get('/api/videos').json()
+    assert len(videos) == 1
+    assert videos[0]['status'] == 'failed'
 
 
 def test_retry_invokes_runner_with_recorded_url(out_root: Path):

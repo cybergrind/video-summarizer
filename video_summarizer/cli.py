@@ -8,7 +8,7 @@ from pathlib import Path
 from video_summarizer import __version__
 from video_summarizer.download import DEFAULT_COOKIES_FROM_BROWSER
 from video_summarizer.pipeline import process
-from video_summarizer.summarize import DEFAULT_AGENT_CMD
+from video_summarizer.summarize import DEFAULT_AGENT_CMD, DEFAULT_AGENT_TIMEOUT
 from video_summarizer.transcribe import DEFAULT_WHISPER_CMD
 
 
@@ -44,6 +44,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_AGENT_CMD,
         help=f'custom summarizer command; transcript on stdin, HTML on stdout (default: {DEFAULT_AGENT_CMD!r})',
     )
+    parser.add_argument(
+        '--agent-timeout',
+        type=float,
+        default=DEFAULT_AGENT_TIMEOUT,
+        help=f'seconds before the summarizer is killed (default: {DEFAULT_AGENT_TIMEOUT})',
+    )
     parser.add_argument('--transcript-only', action='store_true', help='stop after transcription (no summary)')
     parser.add_argument('--force', action='store_true', help='ignore cached artifacts and re-run every stage')
     parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
@@ -64,6 +70,7 @@ def main(argv: list[str] | None = None) -> int:
         whisper_cmd=args.whisper_cmd,
         whisper_device=args.whisper_device,
         agent_cmd=args.agent_cmd,
+        agent_timeout=args.agent_timeout,
         transcript_only=args.transcript_only,
         force=args.force,
     )

@@ -24,6 +24,19 @@ def test_summarize_rejects_non_html_output(tmp_path: Path):
     assert not (tmp_path / 'summary.html').exists()
 
 
+def test_summarize_regenerates_invalid_cached_summary(tmp_path: Path):
+    # a stale broken summary (e.g. "Execution error") must not be treated as cached
+    (tmp_path / 'summary.html').write_text('Execution error')
+    out = summarize(_transcript(tmp_path), tmp_path, agent_cmd="printf '<!DOCTYPE html><html></html>'")
+    assert out.read_text().lower().startswith('<!doctype html')
+
+
+def test_summarize_times_out(tmp_path: Path):
+    with pytest.raises(RuntimeError, match='timed out'):
+        summarize(_transcript(tmp_path), tmp_path, agent_cmd='sleep 5', timeout=0.3)
+    assert not (tmp_path / 'summary.html').exists()
+
+
 def test_summarize_strips_chatty_preamble(tmp_path: Path):
     # the model sometimes prepends prose / appends commentary around the page
     out = summarize(

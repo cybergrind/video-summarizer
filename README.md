@@ -77,6 +77,7 @@ uv run vsum <url> [options]
                          yt-dlp cookies spec BROWSER[+KEYRING][:PROFILE_PATH]
                          (default: brave+gnomekeyring:<brave config dir>)
   --agent-cmd 'CMD'      custom summarizer command (see below)
+  --agent-timeout SECS   kill the summarizer if it overruns (default: 600)
 ```
 
 Re-running is cheap: each stage skips work whose artifact already exists. Use
@@ -103,12 +104,16 @@ uv run vsum-web --port 9000 --out ./out
 ```
 
 - **+** button — paste a video URL; it's queued and processed in the background.
-- The list **auto-refreshes** (polls every few seconds), so a summary appears on
-  its own once processing finishes.
-- Each row shows the video's real title (from yt-dlp) and date; click to open its
-  `summary.html`, or **✕** to delete it.
-- Processing steps are logged to the server console; a failed job is logged with a
-  clear error instead of writing a broken summary.
+- The list **auto-refreshes** (polls every few seconds). Each row shows the
+  video's real title (from yt-dlp) and one of three states:
+  - **done** — click the title to open its `summary.html`
+  - **processing…** — transcription/summarization is running (summaries take a
+    couple of minutes)
+  - **failed** — something went wrong; click **⟳** to retry (it resumes from the
+    failed step — download/transcript are cached)
+- **✕** deletes a video. Steps are logged to the server console; a failed job is
+  logged with a clear error instead of writing a broken summary, and the
+  summarizer is killed if it overruns `--agent-timeout` (default 600s).
 
 It reads/writes the same `out/<video-id>/` directory as the CLI.
 

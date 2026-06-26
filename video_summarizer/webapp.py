@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from video_summarizer.pipeline import process
+from video_summarizer.summarize import looks_like_html
 
 
 log = logging.getLogger(__name__)
@@ -50,26 +51,45 @@ def _title(run_dir: Path) -> str:
     return run_dir.name
 
 
-def list_videos(out_root: Path) -> list[dict]:
-    """Added videos, newest first. status is 'done' once summary.html exists,
-    else 'pending' (still processing or summarization failed — retryable)."""
+def _meta_url(run_dir: Path) -> str | None:
+    meta = run_dir / META_NAME
+    if meta.is_file():
+        try:
+            return json.loads(meta.read_text()).get('url')
+        except json.JSONDecodeError, OSError:
+            return None
+    return None
+
+
+def list_videos(out_root: Path, processing: set[str] | None = None) -> list[dict]:
+    """Added videos, newest first. status is 'done' once a valid summary exists,
+    'processing' while its URL is being worked on, else 'failed' (retryable)."""
+    processing = processing or set()
     videos = []
     for run_dir in out_root.iterdir():
         if not run_dir.is_dir():
             continue
         summary = run_dir / SUMMARY_HTML
         meta = run_dir / META_NAME
-        done = summary.is_file()
+        # A summary that isn't valid HTML (e.g. a stale "Execution error") counts
+        # as not-done, so it shows as failed/processing and offers a retry button.
+        done = summary.is_file() and looks_like_html(summary.read_text(errors='ignore'))
         if not done and not meta.is_file():
             continue  # never added through us (e.g. a stray dir)
-        mtime = (summary if done else meta).stat().st_mtime
+        if done:
+            status = 'done'
+        elif _meta_url(run_dir) in processing:
+            status = 'processing'
+        else:
+            status = 'failed'
+        mtime = (summary if summary.is_file() else meta).stat().st_mtime
         videos.append(
             {
                 'id': run_dir.name,
                 'title': _title(run_dir),
                 'date': datetime.fromtimestamp(mtime).isoformat(timespec='seconds'),
                 'mtime': mtime,
-                'status': 'done' if done else 'pending',
+                'status': status,
             }
         )
     return sorted(videos, key=lambda v: v['mtime'], reverse=True)
@@ -94,12 +114,21 @@ def _process_logging(url: str, out_root: Path, **opts: object) -> None:
 
 def create_app(out_root: Path, runner: Callable[[str], object] | None = None) -> FastAPI:
     out_root.mkdir(parents=True, exist_ok=True)
-    run = runner if runner is not None else (lambda url: _process_logging(url, out_root))
+    base_runner = runner if runner is not None else (lambda url: _process_logging(url, out_root))
+    processing: set[str] = set()  # URLs currently being worked on (for live status)
+
+    def run(url: str) -> None:
+        processing.add(url)
+        try:
+            base_runner(url)
+        finally:
+            processing.discard(url)
+
     app = FastAPI(title='video-summarizer')
 
     @app.get('/api/videos')
     def get_videos() -> list[dict]:
-        return list_videos(out_root)
+        return list_videos(out_root, processing)
 
     @app.post('/api/videos', status_code=202)
     def add_video(req: AddRequest, background: BackgroundTasks) -> dict:
@@ -176,9 +205,11 @@ INDEX_HTML = """<!DOCTYPE html>
   li a { flex: 1; text-decoration: none; color: inherit; }
   li .name { flex: 1; }
   li .date { color: #888; font-size: .85rem; }
-  .pending .name { color: #888; }
-  .badge { font-size: .7rem; text-transform: uppercase; letter-spacing: .04em; color: #b26a00;
-           background: #fff3e0; border-radius: .5rem; padding: .05rem .4rem; margin-left: .4rem; }
+  li:not(.done) .name { color: #888; }
+  .badge { font-size: .7rem; text-transform: uppercase; letter-spacing: .04em;
+           border-radius: .5rem; padding: .05rem .4rem; margin-left: .4rem; }
+  .badge.processing { color: #06c; background: #e7f0ff; }
+  .badge.failed { color: #c0392b; background: #fdecea; }
   .icon { border: none; background: none; cursor: pointer; font-size: 1.1rem; line-height: 1; }
   .retry { color: #06c; }
   .del { color: #c00; }
@@ -202,11 +233,13 @@ async function load() {
     const li = document.createElement('li');
     const id = encodeURIComponent(v.id);
     const when = new Date(v.date).toLocaleString();
+    li.className = v.status;
     if (v.status === 'done') {
       li.innerHTML = `<a class="name" href="/out/${id}/summary.html">${esc(v.title)}</a>`;
+    } else if (v.status === 'processing') {
+      li.innerHTML = `<span class="name">${esc(v.title)}<span class="badge processing">processing…</span></span>`;
     } else {
-      li.className = 'pending';
-      li.innerHTML = `<span class="name">${esc(v.title)}<span class="badge">not summarized</span></span>`
+      li.innerHTML = `<span class="name">${esc(v.title)}<span class="badge failed">failed</span></span>`
         + `<button class="icon retry" title="Retry summarization">⟳</button>`;
       li.querySelector('.retry').onclick = async (e) => {
         e.target.disabled = true;

@@ -10,9 +10,18 @@ from video_summarizer._run import run
 log = logging.getLogger(__name__)
 
 DEFAULT_AGENT_CMD = 'claude -p'
+# Cap the summarizer so a hung agent fails (and stays retryable) instead of
+# leaving a job stuck forever. ~2x the slowest observed claude -p run.
+DEFAULT_AGENT_TIMEOUT = 600
 
 PROMPT_PATH = Path(__file__).parent / 'prompt.md'
 SUMMARY_HTML = 'summary.html'
+
+
+def looks_like_html(text: str) -> bool:
+    """Cheap check that the text is an HTML document, not prose or an error."""
+    lower = text.lower()
+    return '<html' in lower or '<!doctype html' in lower
 
 
 def _extract_html(text: str) -> str:
@@ -30,21 +39,30 @@ def _extract_html(text: str) -> str:
     return text[start:end].strip()
 
 
-def summarize(transcript: Path, run_dir: Path, agent_cmd: str = DEFAULT_AGENT_CMD, force: bool = False) -> Path:
+def summarize(
+    transcript: Path,
+    run_dir: Path,
+    agent_cmd: str = DEFAULT_AGENT_CMD,
+    force: bool = False,
+    timeout: float = DEFAULT_AGENT_TIMEOUT,
+) -> Path:
     """Summarize `transcript` into run_dir/summary.html.
 
     The summarizer is swappable: `agent_cmd` receives the prompt + transcript on
     stdin and must print the HTML to stdout. Defaults to `claude -p`. Skips work
-    if the summary already exists, unless `force` is set.
+    if a valid summary already exists, unless `force` is set. `timeout` (seconds)
+    bounds the agent so a hung run fails cleanly.
     """
     summary = run_dir / SUMMARY_HTML
     if summary.exists() and not force:
-        log.info('Summary cached: %s', summary)
-        return summary
+        if looks_like_html(summary.read_text()):
+            log.info('Summary cached: %s', summary)
+            return summary
+        log.info('Cached summary is not valid HTML — regenerating: %s', summary)
 
     log.info('Summarizing %s with %r', transcript.name, agent_cmd)
     stdin = f'{PROMPT_PATH.read_text()}\n\n{transcript.read_text()}'
-    result = run(shlex.split(agent_cmd), stdin=stdin)
+    result = run(shlex.split(agent_cmd), stdin=stdin, timeout=timeout)
     html = _extract_html(result.stdout)
 
     # The agent may exit 0 yet print an error (e.g. claude's "Execution error") or
