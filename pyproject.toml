@@ -11,6 +11,9 @@ dependencies = [
   "secretstorage; sys_platform == 'linux'",
   # faster-whisper CLI for transcription (no torch; CUDA/CPU auto-detected).
   'whisper-ctranslate2',
+  # Web UI to queue URLs and browse summaries.
+  'fastapi',
+  'uvicorn',
 ]
 
 [project.optional-dependencies]
@@ -21,10 +24,11 @@ cuda = ['nvidia-cublas-cu12', 'nvidia-cudnn-cu12']
 
 [project.scripts]
 vsum = 'video_summarizer.cli:main'
+vsum-web = 'video_summarizer.webapp:main'
 
 # installed with: uv sync
 [dependency-groups]
-dev = ['ruff', 'pre-commit>=4.5.1', 'uv>=0.11.6', 'pyrefly>=0.59', 'ipython']
+dev = ['ruff', 'pre-commit>=4.5.1', 'uv>=0.11.6', 'pyrefly>=0.59', 'ipython', 'pytest', 'httpx']
 
 [build-system]
 requires = ['hatchling']

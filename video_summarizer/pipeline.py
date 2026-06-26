@@ -1,0 +1,31 @@
+"""Orchestrate the three stages: download -> transcribe -> summarize."""
+
+from pathlib import Path
+
+from video_summarizer.download import DEFAULT_COOKIES_FROM_BROWSER, download_audio
+from video_summarizer.summarize import DEFAULT_AGENT_CMD, summarize
+from video_summarizer.transcribe import DEFAULT_WHISPER_CMD, transcribe
+
+
+def process(
+    url: str,
+    out_root: Path,
+    *,
+    cookies_from_browser: str = DEFAULT_COOKIES_FROM_BROWSER,
+    whisper_model: str = 'small',
+    whisper_cmd: str = DEFAULT_WHISPER_CMD,
+    whisper_device: str = 'cpu',
+    agent_cmd: str = DEFAULT_AGENT_CMD,
+    transcript_only: bool = False,
+    force: bool = False,
+) -> Path:
+    """Run the full pipeline for `url`, returning the final artifact path
+    (transcript.txt when transcript_only, else summary.html)."""
+    audio = download_audio(url, out_root, cookies_from_browser=cookies_from_browser, force=force)
+    run_dir = audio.parent
+    transcript = transcribe(
+        audio, run_dir, model=whisper_model, whisper_cmd=whisper_cmd, device=whisper_device, force=force
+    )
+    if transcript_only:
+        return transcript
+    return summarize(transcript, run_dir, agent_cmd=agent_cmd, force=force)

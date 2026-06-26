@@ -1,0 +1,161 @@
+"""FastAPI web UI: queue URLs to transcribe and browse/delete summaries."""
+
+import re
+import shutil
+from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
+
+from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from video_summarizer.pipeline import process
+
+
+SUMMARY_HTML = 'summary.html'
+_TITLE_RE = re.compile(r'<title>(.*?)</title>', re.IGNORECASE | re.DOTALL)
+_TITLE_PREFIX = re.compile(r'^\s*Video Summary\s*[—:-]\s*', re.IGNORECASE)
+
+
+class AddRequest(BaseModel):
+    url: str
+
+
+def _title(summary: Path) -> str:
+    match = _TITLE_RE.search(summary.read_text())
+    title = match.group(1).strip() if match else ''
+    return _TITLE_PREFIX.sub('', title) or summary.parent.name
+
+
+def list_videos(out_root: Path) -> list[dict]:
+    """Summarized videos (those with a summary.html), newest first."""
+    videos = []
+    for run_dir in out_root.iterdir():
+        summary = run_dir / SUMMARY_HTML
+        if not summary.is_file():
+            continue
+        mtime = summary.stat().st_mtime
+        videos.append(
+            {
+                'id': run_dir.name,
+                'title': _title(summary),
+                'date': datetime.fromtimestamp(mtime).isoformat(timespec='seconds'),
+                'mtime': mtime,
+            }
+        )
+    return sorted(videos, key=lambda v: v['mtime'], reverse=True)
+
+
+def _resolve_run_dir(out_root: Path, video_id: str) -> Path:
+    """Resolve out_root/<video_id>, rejecting anything that escapes out_root."""
+    run_dir = (out_root / video_id).resolve()
+    if run_dir.parent != out_root.resolve():
+        raise HTTPException(status_code=400, detail='invalid video id')
+    return run_dir
+
+
+def create_app(out_root: Path, runner: Callable[[str], object] | None = None) -> FastAPI:
+    out_root.mkdir(parents=True, exist_ok=True)
+    run = runner if runner is not None else (lambda url: process(url, out_root))
+    app = FastAPI(title='video-summarizer')
+
+    @app.get('/api/videos')
+    def get_videos() -> list[dict]:
+        return list_videos(out_root)
+
+    @app.post('/api/videos', status_code=202)
+    def add_video(req: AddRequest, background: BackgroundTasks) -> dict:
+        background.add_task(run, req.url)
+        return {'status': 'accepted', 'url': req.url}
+
+    @app.delete('/api/videos/{video_id}')
+    def delete_video(video_id: str) -> dict:
+        run_dir = _resolve_run_dir(out_root, video_id)
+        if run_dir.is_dir():
+            shutil.rmtree(run_dir)
+        return {'status': 'deleted', 'id': video_id}
+
+    @app.get('/', response_class=HTMLResponse)
+    def index() -> str:
+        return INDEX_HTML
+
+    # Serve the generated artifacts so the list can link to each summary.html.
+    app.mount('/out', StaticFiles(directory=out_root), name='out')
+    return app
+
+
+def main() -> None:
+    import argparse
+
+    import uvicorn
+
+    parser = argparse.ArgumentParser(prog='vsum-web', description='Web UI for video-summarizer.')
+    parser.add_argument('--host', default='0.0.0.0', help='interface to bind (default: 0.0.0.0, all)')
+    parser.add_argument('--port', type=int, default=8101, help='port (default: 8101)')
+    parser.add_argument('--out', type=Path, default=Path('out'), help='output root (default: ./out)')
+    args = parser.parse_args()
+    uvicorn.run(create_app(args.out), host=args.host, port=args.port)
+
+
+INDEX_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>video-summarizer</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
+  header { display: flex; align-items: center; gap: .75rem; }
+  h1 { font-size: 1.4rem; margin: 0; flex: 1; }
+  button { cursor: pointer; }
+  #add { font-size: 1.4rem; width: 2.2rem; height: 2.2rem; border-radius: 50%; border: 1px solid #ccc; }
+  ul { list-style: none; padding: 0; }
+  li { display: flex; align-items: center; gap: .75rem; padding: .6rem 0; border-bottom: 1px solid #eee; }
+  li a { flex: 1; text-decoration: none; color: inherit; }
+  li .date { color: #888; font-size: .85rem; }
+  .del { border: none; background: none; color: #c00; font-size: 1.1rem; }
+  .empty { color: #888; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Summaries</h1>
+  <button id="add" title="Add a video URL">+</button>
+</header>
+<ul id="list"><li class="empty">Loading…</li></ul>
+<script>
+async function load() {
+  const videos = await (await fetch('/api/videos')).json();
+  const list = document.getElementById('list');
+  if (!videos.length) { list.innerHTML = '<li class="empty">No summaries yet.</li>'; return; }
+  list.innerHTML = '';
+  for (const v of videos) {
+    const li = document.createElement('li');
+    const when = new Date(v.date).toLocaleString();
+    li.innerHTML = `<a href="/out/${v.id}/summary.html">${v.title}</a>`
+      + `<span class="date">${when}</span>`
+      + `<button class="del" title="Delete">✕</button>`;
+    li.querySelector('.del').onclick = async () => {
+      if (!confirm(`Delete "${v.title}"?`)) return;
+      await fetch('/api/videos/' + encodeURIComponent(v.id), { method: 'DELETE' });
+      load();
+    };
+    list.appendChild(li);
+  }
+}
+document.getElementById('add').onclick = async () => {
+  const url = prompt('Video URL to transcribe:');
+  if (!url) return;
+  await fetch('/api/videos', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url }),
+  });
+  alert('Queued. The summary will appear here once processing finishes.');
+};
+load();
+</script>
+</body>
+</html>
+"""

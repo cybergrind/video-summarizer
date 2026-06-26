@@ -94,6 +94,21 @@ Re-running is cheap: each stage skips work whose artifact already exists. Use
 - **Full** — the complete transcript, split into readable sections with the most
   important phrases emphasized.
 
+## Web UI
+
+A small FastAPI app to queue URLs and browse summaries:
+
+```bash
+uv run vsum-web                 # serves on http://0.0.0.0:8101
+uv run vsum-web --port 9000 --out ./out
+```
+
+- **+** button — paste a video URL; it's queued and processed in the background.
+- The list shows already-summarized videos by date with their title; click one to
+  open its `summary.html`, or **✕** to delete it.
+
+It reads/writes the same `out/<video-id>/` directory as the CLI.
+
 ## Custom agent / harness
 
 By default the transcript is summarized by `claude -p`. To use a different agent

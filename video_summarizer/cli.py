@@ -5,9 +5,10 @@ import sys
 from pathlib import Path
 
 from video_summarizer import __version__
-from video_summarizer.download import DEFAULT_COOKIES_FROM_BROWSER, download_audio
-from video_summarizer.summarize import DEFAULT_AGENT_CMD, summarize
-from video_summarizer.transcribe import DEFAULT_WHISPER_CMD, transcribe
+from video_summarizer.download import DEFAULT_COOKIES_FROM_BROWSER
+from video_summarizer.pipeline import process
+from video_summarizer.summarize import DEFAULT_AGENT_CMD
+from video_summarizer.transcribe import DEFAULT_WHISPER_CMD
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -51,23 +52,18 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
-    audio = download_audio(args.url, args.out, cookies_from_browser=args.cookies_from_browser, force=args.force)
-    run_dir = audio.parent
-    transcript = transcribe(
-        audio,
-        run_dir,
-        model=args.whisper_model,
+    artifact = process(
+        args.url,
+        args.out,
+        cookies_from_browser=args.cookies_from_browser,
+        whisper_model=args.whisper_model,
         whisper_cmd=args.whisper_cmd,
-        device=args.whisper_device,
+        whisper_device=args.whisper_device,
+        agent_cmd=args.agent_cmd,
+        transcript_only=args.transcript_only,
         force=args.force,
     )
-
-    if args.transcript_only:
-        print(transcript)
-        return 0
-
-    summary = summarize(transcript, run_dir, agent_cmd=args.agent_cmd, force=args.force)
-    print(summary)
+    print(artifact)
     return 0
 
 

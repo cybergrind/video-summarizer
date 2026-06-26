@@ -1,0 +1,96 @@
+from pathlib import Path
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+from video_summarizer.webapp import _resolve_run_dir, create_app
+
+
+def _make_summary(out_root: Path, video_id: str, title: str) -> Path:
+    run_dir = out_root / video_id
+    run_dir.mkdir(parents=True)
+    summary = run_dir / 'summary.html'
+    summary.write_text(f'<!DOCTYPE html><html><head><title>{title}</title></head><body>x</body></html>')
+    return run_dir
+
+
+@pytest.fixture
+def out_root(tmp_path: Path) -> Path:
+    return tmp_path / 'out'
+
+
+@pytest.fixture
+def client(out_root: Path) -> TestClient:
+    out_root.mkdir(parents=True)
+    return TestClient(create_app(out_root))
+
+
+def test_list_videos_empty(client: TestClient):
+    resp = client.get('/api/videos')
+    assert resp.status_code == 200
+    assert resp.json() == []
+
+
+def test_list_videos_returns_summarized(out_root: Path):
+    _make_summary(out_root, 'abc123', 'My Great Talk')
+    client = TestClient(create_app(out_root))
+
+    resp = client.get('/api/videos')
+    assert resp.status_code == 200
+    videos = resp.json()
+    assert len(videos) == 1
+    assert videos[0]['id'] == 'abc123'
+    assert videos[0]['title'] == 'My Great Talk'
+    assert videos[0]['date']  # some human/ISO date string
+
+
+def test_list_skips_unsummarized_dirs(out_root: Path):
+    # a run dir that only has audio, no summary yet, must not appear
+    (out_root / 'pending').mkdir(parents=True)
+    (out_root / 'pending' / 'audio.mp3').write_bytes(b'x')
+    client = TestClient(create_app(out_root))
+
+    assert client.get('/api/videos').json() == []
+
+
+def test_add_video_invokes_runner(out_root: Path):
+    calls: list[str] = []
+    client = TestClient(create_app(out_root, runner=calls.append))
+
+    resp = client.post('/api/videos', json={'url': 'https://youtu.be/xyz'})
+
+    assert resp.status_code == 202
+    assert calls == ['https://youtu.be/xyz']
+
+
+def test_add_video_requires_url(client: TestClient):
+    assert client.post('/api/videos', json={}).status_code == 422
+
+
+def test_delete_video_removes_dir(out_root: Path):
+    _make_summary(out_root, 'gone', 'Bye')
+    client = TestClient(create_app(out_root))
+
+    resp = client.delete('/api/videos/gone')
+
+    assert resp.status_code == 200
+    assert not (out_root / 'gone').exists()
+
+
+def test_resolve_run_dir_rejects_traversal(out_root: Path):
+    out_root.mkdir(parents=True)
+    with pytest.raises(HTTPException) as exc:
+        _resolve_run_dir(out_root, '../secret')
+    assert exc.value.status_code == 400
+
+
+def test_resolve_run_dir_accepts_plain_id(out_root: Path):
+    out_root.mkdir(parents=True)
+    assert _resolve_run_dir(out_root, 'abc123') == (out_root / 'abc123').resolve()
+
+
+def test_index_page_served(client: TestClient):
+    resp = client.get('/')
+    assert resp.status_code == 200
+    assert 'text/html' in resp.headers['content-type']
