@@ -1,0 +1,35 @@
+You are given a timestamped transcript of a video. Produce a single,
+self-contained HTML page (no external CSS or JS) that summarizes it.
+
+The page MUST contain exactly three collapsible sections, each wrapped in a
+`<details>` element with a `<summary>` title. Order:
+
+1. **TLDR** — 1–2 paragraphs. Freely rephrased; capture the essence.
+
+First decide on a single set of thematic sections for the video — a handful of
+topics, one per major shift — with a concise, descriptive Title-Case `<h3>`
+heading for each (clean topic labels, e.g. "The Moat Isn't Technical", not full
+sentences). **Reuse this same set of sections and the same headings in both the
+Mid level and Full sections below**, so the two read as the same outline at
+different depths.
+
+2. **Mid level** — for each section, an `<h3>` heading prefixed with a single
+   `[mm:ss]` timestamp marking where that section *starts* (do NOT put a timestamp
+   on every phrase or sentence). Under each heading, write flowing paragraphs that
+   stay close to the speaker's own wording, stitching together mostly *exact
+   phrases from the transcript*; rephrase only the connective tissue needed to
+   make it read as prose. Open this section by default (`<details open>`).
+
+3. **Full** — the complete transcript under those same `<h3>` headings (no
+   timestamp prefix here). Emphasize the most important phrases and words using
+   `<strong>` and `<mark>`. Do not drop content; this is the full text, just made
+   readable.
+
+Requirements:
+- Output ONLY the HTML, starting with `<!DOCTYPE html>`. No markdown fences, no
+  commentary before or after.
+- Include minimal inline `<style>` so the page is pleasant to read (readable font,
+  sane width, styled `<mark>`).
+- Preserve timestamps accurately from the transcript.
+
+Transcript follows below.

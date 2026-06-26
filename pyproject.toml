@@ -1,0 +1,77 @@
+[project]
+name = 'video-summarizer'
+version = '0.1.0'
+description = 'Download a video, transcribe it, and produce a structured HTML summary'
+authors = [{ name = 'github.com/cybergrind' }]
+license = { text = 'Apache-2.0' }
+requires-python = '>=3.14'
+dependencies = [
+  'yt-dlp',
+  # Required by yt-dlp to read cookies from the GNOME keyring on Linux.
+  "secretstorage; sys_platform == 'linux'",
+  # faster-whisper CLI for transcription (no torch; CUDA/CPU auto-detected).
+  'whisper-ctranslate2',
+]
+
+[project.optional-dependencies]
+# GPU transcription: `uv sync --extra cuda`, then `vsum ... --whisper-device cuda`.
+# Provides the CUDA 12 cuBLAS/cuDNN libs ctranslate2 needs (auto-added to the
+# loader path at runtime). Needs an NVIDIA GPU + driver.
+cuda = ['nvidia-cublas-cu12', 'nvidia-cudnn-cu12']
+
+[project.scripts]
+vsum = 'video_summarizer.cli:main'
+
+# installed with: uv sync
+[dependency-groups]
+dev = ['ruff', 'pre-commit>=4.5.1', 'uv>=0.11.6', 'pyrefly>=0.59', 'ipython']
+
+[build-system]
+requires = ['hatchling']
+build-backend = 'hatchling.build'
+
+[tool.ruff]
+line-length = 120
+target-version = 'py314'
+indent-width = 4
+exclude = ['.venv', '.git']
+
+[tool.ruff.format]
+quote-style = 'single'
+
+[tool.ruff.lint.isort]
+combine-as-imports = true
+known-first-party = ['video_summarizer']
+lines-after-imports = 2
+
+[tool.ruff.lint]
+ignore = [
+  'T201',  # print
+  'G004',  # logging format
+  'Q000',  # quotes
+  'Q001',  # quotes
+  'Q003',  # quotes
+]
+fixable = ['ALL']
+select = [
+  'E',     # pycodestyle
+  'F',     # pyflakes
+  'I',     # isort
+  'B',     # flake8-bugbear
+  'UP',    # pyupgrade
+  'C4',    # flake8-comprehensions
+  'SIM',   # flake8-simplify
+  'G',     # flake8-logging-format
+  'ASYNC', # flake8-async
+  'PIE',   # flake8-pie
+  'T20',   # flake8-print
+  'PT',    # flake8-pytest-style
+  'Q',     # flake8-quotes
+  'RUF',
+]
+exclude = []
+
+[tool.ruff.lint.flake8-quotes]
+docstring-quotes = 'double'
+inline-quotes = 'single'
+multiline-quotes = 'single'

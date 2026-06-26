@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Tooling caches
+.ruff_cache/
+.pyrefly_cache/
+.pytest_cache/
+
+# Pipeline output (downloaded audio, transcripts, generated summaries)
+out/

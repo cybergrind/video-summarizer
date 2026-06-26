@@ -1,0 +1,135 @@
+# video-summarizer
+
+Download a video, transcribe it, and get a structured HTML summary.
+
+```
+URL ──▶ yt-dlp (download) ──▶ whisper (transcript) ──▶ claude -p (summarize) ──▶ summary.html
+```
+
+- **Download** with `yt-dlp`, authenticating via cookies from your local **Brave**
+  browser (decrypted through the GNOME keyring / libsecret).
+- **Transcribe** the audio with **whisper** into timestamped segments.
+- **Summarize** with `claude -p` (or any custom agent/harness) into a
+  self-contained HTML page with three expandable sections.
+
+## Requirements
+
+- Python **3.14+** and [`uv`](https://docs.astral.sh/uv/)
+- `ffmpeg` — used by yt-dlp for audio extraction and by whisper
+- [`deno`](https://deno.com/) — a JS runtime yt-dlp uses to solve YouTube's
+  challenge (`--remote-components ejs:github`)
+- [`claude`](https://docs.anthropic.com/en/docs/claude-code) CLI (for the default
+  summarizer) — or your own agent command, see below
+- Brave browser with a logged-in session, and the GNOME keyring unlocked
+
+`yt-dlp` and the whisper CLI (`whisper-ctranslate2`) are Python deps installed by
+`uv sync` — you don't install them separately. The `secretstorage` dep (also from
+`uv sync`) lets yt-dlp read cookies from the GNOME keyring.
+
+## Install
+
+```bash
+uv sync
+```
+
+### GPU (optional)
+
+Transcription runs on CPU by default. To use an NVIDIA GPU (much faster), install
+the `cuda` extra and pass `--whisper-device cuda`:
+
+```bash
+uv sync --extra cuda
+uv run vsum '<url>' --whisper-device cuda
+```
+
+The extra bundles the CUDA 12 cuBLAS/cuDNN libraries whisper needs; they're added
+to the loader path automatically at runtime. Requires an NVIDIA GPU + driver. If
+CUDA fails to initialize, fall back with `--whisper-device cpu`.
+
+## Usage
+
+Pass any URL that yt-dlp accepts (YouTube, Vimeo, direct links, …):
+
+```bash
+uv run vsum 'https://www.youtube.com/watch?v=NNvemNmCYbQ'
+```
+
+This writes everything under `out/<video-id>/`:
+
+```
+out/<video-id>/
+  audio.mp3         # extracted audio
+  transcript.json   # whisper segments (start, end, text)
+  transcript.txt    # human-readable, with [mm:ss] timestamps
+  summary.html      # the final summary  ← open this
+```
+
+### Options
+
+```bash
+uv run vsum <url> [options]
+
+  --out DIR              output root (default: ./out)
+  --whisper-model NAME   whisper model: tiny|base|small|medium|large (default: small)
+  --whisper-cmd CMD      whisper CLI to invoke (default: whisper-ctranslate2)
+  --whisper-device DEV   auto|cpu|cuda (default: cpu)
+  --transcript-only      stop after transcription (no summary)
+  --force                ignore cached artifacts and re-run every stage
+  --cookies-from-browser SPEC
+                         yt-dlp cookies spec BROWSER[+KEYRING][:PROFILE_PATH]
+                         (default: brave+gnomekeyring:<brave config dir>)
+  --agent-cmd 'CMD'      custom summarizer command (see below)
+```
+
+Re-running is cheap: each stage skips work whose artifact already exists. Use
+`--force` to redo everything.
+
+## The summary
+
+`summary.html` is a single self-contained file with three collapsible sections:
+
+- **TLDR** — 1–2 paragraphs, freely rephrased.
+- **Mid level** — mostly exact phrases from the video, each with a timestamp;
+  rephrased only when necessary. Arbitrary length.
+- **Full** — the complete transcript, split into readable sections with the most
+  important phrases emphasized.
+
+## Custom agent / harness
+
+By default the transcript is summarized by `claude -p`. To use a different agent
+or harness, pass `--agent-cmd`. The transcript is sent on **stdin** and the
+command must print the HTML to **stdout**:
+
+```bash
+# any command that reads stdin and writes HTML to stdout
+uv run vsum <url> --agent-cmd 'claude -p'
+uv run vsum <url> --agent-cmd 'my-agent --prompt-file video_summarizer/prompt.md'
+uv run vsum <url> --agent-cmd 'ollama run llama3'
+```
+
+The summarization prompt lives in `video_summarizer/prompt.md` — point your
+harness at it (or inline it) so the output matches the three-section contract.
+
+## Interactive / from another agent
+
+Often another agent (or you, mid-Claude-session) just wants the text and will do
+the summarizing itself. Stop after transcription and read the transcript:
+
+```bash
+uv run vsum '<url>' --transcript-only
+cat out/<video-id>/transcript.txt        # timestamped, ready to summarize
+```
+
+From inside a Claude Code session you can then ask the model to summarize
+`transcript.txt` directly, or feed it to any tool — no need to call `claude -p`
+through this CLI.
+
+## Development
+
+```bash
+uv sync
+uv run pre-commit install
+uv run pre-commit run --all-files   # ruff + ruff-format + pyrefly
+```
+
+See `AGENTS.md` for conventions and architecture.
