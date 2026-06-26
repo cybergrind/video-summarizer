@@ -51,19 +51,25 @@ def _title(run_dir: Path) -> str:
 
 
 def list_videos(out_root: Path) -> list[dict]:
-    """Summarized videos (those with a summary.html), newest first."""
+    """Added videos, newest first. status is 'done' once summary.html exists,
+    else 'pending' (still processing or summarization failed — retryable)."""
     videos = []
     for run_dir in out_root.iterdir():
-        summary = run_dir / SUMMARY_HTML
-        if not summary.is_file():
+        if not run_dir.is_dir():
             continue
-        mtime = summary.stat().st_mtime
+        summary = run_dir / SUMMARY_HTML
+        meta = run_dir / META_NAME
+        done = summary.is_file()
+        if not done and not meta.is_file():
+            continue  # never added through us (e.g. a stray dir)
+        mtime = (summary if done else meta).stat().st_mtime
         videos.append(
             {
                 'id': run_dir.name,
                 'title': _title(run_dir),
                 'date': datetime.fromtimestamp(mtime).isoformat(timespec='seconds'),
                 'mtime': mtime,
+                'status': 'done' if done else 'pending',
             }
         )
     return sorted(videos, key=lambda v: v['mtime'], reverse=True)
@@ -99,6 +105,20 @@ def create_app(out_root: Path, runner: Callable[[str], object] | None = None) ->
     def add_video(req: AddRequest, background: BackgroundTasks) -> dict:
         background.add_task(run, req.url)
         return {'status': 'accepted', 'url': req.url}
+
+    @app.post('/api/videos/{video_id}/retry', status_code=202)
+    def retry_video(video_id: str, background: BackgroundTasks) -> dict:
+        run_dir = _resolve_run_dir(out_root, video_id)
+        meta = run_dir / META_NAME
+        if not meta.is_file():
+            raise HTTPException(status_code=404, detail='unknown video')
+        try:
+            url = json.loads(meta.read_text())['url']
+        except (json.JSONDecodeError, KeyError, OSError) as exc:
+            raise HTTPException(status_code=422, detail='no URL recorded for this video') from exc
+        # force=False: download/transcript are cached, so this resumes at the failed step.
+        background.add_task(run, url)
+        return {'status': 'accepted', 'id': video_id}
 
     @app.delete('/api/videos/{video_id}')
     def delete_video(video_id: str) -> dict:
@@ -154,8 +174,14 @@ INDEX_HTML = """<!DOCTYPE html>
   ul { list-style: none; padding: 0; }
   li { display: flex; align-items: center; gap: .75rem; padding: .6rem 0; border-bottom: 1px solid #eee; }
   li a { flex: 1; text-decoration: none; color: inherit; }
+  li .name { flex: 1; }
   li .date { color: #888; font-size: .85rem; }
-  .del { border: none; background: none; color: #c00; font-size: 1.1rem; }
+  .pending .name { color: #888; }
+  .badge { font-size: .7rem; text-transform: uppercase; letter-spacing: .04em; color: #b26a00;
+           background: #fff3e0; border-radius: .5rem; padding: .05rem .4rem; margin-left: .4rem; }
+  .icon { border: none; background: none; cursor: pointer; font-size: 1.1rem; line-height: 1; }
+  .retry { color: #06c; }
+  .del { color: #c00; }
   .empty { color: #888; }
 </style>
 </head>
@@ -166,6 +192,7 @@ INDEX_HTML = """<!DOCTYPE html>
 </header>
 <ul id="list"><li class="empty">Loading…</li></ul>
 <script>
+function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
 async function load() {
   const videos = await (await fetch('/api/videos', { cache: 'no-store' })).json();
   const list = document.getElementById('list');
@@ -173,13 +200,25 @@ async function load() {
   list.innerHTML = '';
   for (const v of videos) {
     const li = document.createElement('li');
+    const id = encodeURIComponent(v.id);
     const when = new Date(v.date).toLocaleString();
-    li.innerHTML = `<a href="/out/${v.id}/summary.html">${v.title}</a>`
-      + `<span class="date">${when}</span>`
-      + `<button class="del" title="Delete">✕</button>`;
+    if (v.status === 'done') {
+      li.innerHTML = `<a class="name" href="/out/${id}/summary.html">${esc(v.title)}</a>`;
+    } else {
+      li.className = 'pending';
+      li.innerHTML = `<span class="name">${esc(v.title)}<span class="badge">not summarized</span></span>`
+        + `<button class="icon retry" title="Retry summarization">⟳</button>`;
+      li.querySelector('.retry').onclick = async (e) => {
+        e.target.disabled = true;
+        await fetch(`/api/videos/${id}/retry`, { method: 'POST' });
+        load();
+      };
+    }
+    li.insertAdjacentHTML('beforeend',
+      `<span class="date">${when}</span><button class="icon del" title="Delete">✕</button>`);
     li.querySelector('.del').onclick = async () => {
       if (!confirm(`Delete "${v.title}"?`)) return;
-      await fetch('/api/videos/' + encodeURIComponent(v.id), { method: 'DELETE' });
+      await fetch('/api/videos/' + id, { method: 'DELETE' });
       load();
     };
     list.appendChild(li);

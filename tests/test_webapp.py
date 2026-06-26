@@ -63,6 +63,39 @@ def test_list_skips_unsummarized_dirs(out_root: Path):
     assert client.get('/api/videos').json() == []
 
 
+def test_list_includes_pending_videos(out_root: Path):
+    # added (meta.json written) but summarization not done yet / failed
+    run_dir = out_root / 'failed'
+    run_dir.mkdir(parents=True)
+    (run_dir / 'meta.json').write_text('{"title": "Failed One", "url": "https://youtu.be/f"}')
+    client = TestClient(create_app(out_root))
+
+    videos = client.get('/api/videos').json()
+    assert len(videos) == 1
+    assert videos[0]['status'] == 'pending'
+    assert videos[0]['title'] == 'Failed One'
+
+
+def test_retry_invokes_runner_with_recorded_url(out_root: Path):
+    run_dir = out_root / 'failed'
+    run_dir.mkdir(parents=True)
+    (run_dir / 'meta.json').write_text('{"title": "Failed One", "url": "https://youtu.be/f"}')
+    calls: list[str] = []
+    client = TestClient(create_app(out_root, runner=calls.append))
+
+    resp = client.post('/api/videos/failed/retry')
+
+    assert resp.status_code == 202
+    assert calls == ['https://youtu.be/f']
+
+
+def test_retry_unknown_video_404(out_root: Path):
+    out_root.mkdir(parents=True)
+    client = TestClient(create_app(out_root))
+
+    assert client.post('/api/videos/nope/retry').status_code == 404
+
+
 def test_add_video_invokes_runner(out_root: Path):
     calls: list[str] = []
     client = TestClient(create_app(out_root, runner=calls.append))
