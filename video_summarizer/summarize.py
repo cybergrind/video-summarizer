@@ -15,17 +15,19 @@ PROMPT_PATH = Path(__file__).parent / 'prompt.md'
 SUMMARY_HTML = 'summary.html'
 
 
-def _strip_fences(text: str) -> str:
-    """Drop a leading ```html / ``` fence and its closing ``` if the model wrapped
-    its output, despite the prompt asking for raw HTML."""
-    text = text.strip()
-    if text.startswith('```'):
-        lines = text.splitlines()
-        lines = lines[1:]  # opening fence (``` or ```html)
-        if lines and lines[-1].strip() == '```':
-            lines = lines[:-1]
-        text = '\n'.join(lines).strip()
-    return text
+def _extract_html(text: str) -> str:
+    """Pull the HTML document out of the agent's stdout, discarding anything
+    around it: a code fence, a chatty preamble ("here it is:"), or trailing
+    commentary. Returns '' if no HTML document is present."""
+    lower = text.lower()
+    start = lower.find('<!doctype html')
+    if start == -1:
+        start = lower.find('<html')
+    if start == -1:
+        return ''
+    end = lower.rfind('</html>')
+    end = end + len('</html>') if end != -1 else len(text)
+    return text[start:end].strip()
 
 
 def summarize(transcript: Path, run_dir: Path, agent_cmd: str = DEFAULT_AGENT_CMD, force: bool = False) -> Path:
@@ -43,13 +45,12 @@ def summarize(transcript: Path, run_dir: Path, agent_cmd: str = DEFAULT_AGENT_CM
     log.info('Summarizing %s with %r', transcript.name, agent_cmd)
     stdin = f'{PROMPT_PATH.read_text()}\n\n{transcript.read_text()}'
     result = run(shlex.split(agent_cmd), stdin=stdin)
-    html = _strip_fences(result.stdout)
+    html = _extract_html(result.stdout)
 
     # The agent may exit 0 yet print an error (e.g. claude's "Execution error") or
     # plain prose instead of a page. Refuse to save that as a summary.
-    lowered = html.lower()
-    if '<html' not in lowered and '<!doctype html' not in lowered:
-        detail = f'summarizer {agent_cmd!r} did not return HTML.\n  stdout: {html[:300]!r}'
+    if not html:
+        detail = f'summarizer {agent_cmd!r} did not return HTML.\n  stdout: {result.stdout[:300]!r}'
         stderr = result.stderr.strip()
         if stderr:
             detail += f'\n  stderr: {stderr[:300]!r}'
