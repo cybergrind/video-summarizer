@@ -6,9 +6,8 @@ authors = [{ name = 'github.com/cybergrind' }]
 license = { text = 'Apache-2.0' }
 requires-python = '>=3.14'
 dependencies = [
-  'yt-dlp',
-  # Required by yt-dlp to read cookies from the GNOME keyring on Linux.
-  "secretstorage; sys_platform == 'linux'",
+  # yt-dlp is NOT a dependency on purpose: download.py runs `uvx yt-dlp@latest`
+  # so every invocation uses the newest release (old ones get 403'd by YouTube).
   # faster-whisper CLI for transcription (no torch; CUDA/CPU auto-detected).
   'whisper-ctranslate2',
   # Web UI to queue URLs and browse summaries.

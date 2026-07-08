@@ -22,9 +22,11 @@ URL ──▶ yt-dlp (download) ──▶ whisper (transcript) ──▶ claude 
   summarizer) — or your own agent command, see below
 - Brave browser with a logged-in session, and the GNOME keyring unlocked
 
-`yt-dlp` and the whisper CLI (`whisper-ctranslate2`) are Python deps installed by
-`uv sync` — you don't install them separately. The `secretstorage` dep (also from
-`uv sync`) lets yt-dlp read cookies from the GNOME keyring.
+The whisper CLI (`whisper-ctranslate2`) is a Python dep installed by `uv sync` —
+you don't install it separately. `yt-dlp` is deliberately *not* pinned: the
+downloader runs `uvx yt-dlp@latest` (with `secretstorage` for GNOME-keyring
+cookies), so every run uses the newest release — old yt-dlp versions get 403'd
+by YouTube within weeks.
 
 ## Install
 

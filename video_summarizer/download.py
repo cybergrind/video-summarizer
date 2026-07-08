@@ -21,9 +21,17 @@ DEFAULT_COOKIES_FROM_BROWSER = f'brave+gnomekeyring:{DEFAULT_BRAVE_DIR}'
 
 def _base_args(cookies_from_browser: str) -> list[str]:
     """yt-dlp args common to every invocation: no playlist, cookies, and the EJS
-    remote solver YouTube currently needs to pass its JS ('n') challenge."""
+    remote solver YouTube currently needs to pass its JS ('n') challenge.
+
+    Runs yt-dlp through `uvx yt-dlp@latest` rather than pinning it as a project
+    dependency: YouTube breaks old yt-dlp releases within weeks (403s on media
+    downloads), so every invocation resolves the newest release. secretstorage
+    is needed to read cookies from the GNOME keyring."""
     return [
-        'yt-dlp',
+        'uvx',
+        '--with',
+        'secretstorage',
+        'yt-dlp@latest',
         '--no-playlist',
         '--cookies-from-browser',
         cookies_from_browser,
