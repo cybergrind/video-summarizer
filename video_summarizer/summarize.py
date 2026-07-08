@@ -1,13 +1,19 @@
 """Summarize stage: feed the transcript to an agent and write summary.html."""
 
+import json
 import logging
+import re
 import shlex
+from html import escape
 from pathlib import Path
 
 from video_summarizer._run import run
 
 
 log = logging.getLogger(__name__)
+
+META_NAME = 'meta.json'
+_BODY_RE = re.compile(r'<body[^>]*>', re.IGNORECASE)
 
 # Headless claude runs as a full agent: without these flags it loads the user's
 # global hooks/skills and sometimes tries tools it has no permission for, ending
@@ -45,6 +51,27 @@ def _extract_html(text: str) -> str:
     return text[start:end].strip()
 
 
+def add_backlink(html: str, run_dir: Path) -> str:
+    """Insert a link back to the original video (from run_dir/meta.json) right
+    after <body>. No-op if there is no meta, no URL, or the page already links it."""
+    meta = run_dir / META_NAME
+    if not meta.is_file():
+        return html
+    try:
+        data = json.loads(meta.read_text())
+    except json.JSONDecodeError, OSError:
+        return html
+    url = data.get('url')
+    if not url or url in html:
+        return html
+    title = data.get('title') or 'original video'
+    link = f'<p class="backlink">▶ <a href="{escape(url, quote=True)}">{escape(title)}</a></p>'
+    match = _BODY_RE.search(html)
+    if not match:
+        return html
+    return f'{html[: match.end()]}\n{link}{html[match.end() :]}'
+
+
 def summarize(
     transcript: Path,
     run_dir: Path,
@@ -76,10 +103,10 @@ def summarize(
 
     if summary.is_file() and looks_like_html(summary.read_text()):
         log.info('Agent wrote summary → %s', summary)
-        return summary
-
-    # Fallback: the agent printed the page to stdout instead of writing the file.
-    html = _extract_html(result.stdout)
+        html = summary.read_text()
+    else:
+        # Fallback: the agent printed the page to stdout instead of writing the file.
+        html = _extract_html(result.stdout)
 
     # The agent may exit 0 yet print an error (e.g. claude's "Execution error") or
     # plain prose instead of a page. Refuse to save that as a summary.
@@ -91,6 +118,6 @@ def summarize(
             detail += f'\n  stderr: {stderr[:300]!r}'
         raise RuntimeError(detail)
 
-    summary.write_text(html)
+    summary.write_text(add_backlink(html, run_dir))
     log.info('Wrote summary → %s', summary)
     return summary

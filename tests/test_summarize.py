@@ -1,3 +1,4 @@
+import json
 import shlex
 from pathlib import Path
 
@@ -16,6 +17,22 @@ def test_summarize_writes_html(tmp_path: Path):
     out = summarize(_transcript(tmp_path), tmp_path, agent_cmd="printf '<!DOCTYPE html><html></html>'")
     assert out.name == 'summary.html'
     assert out.read_text().lower().startswith('<!doctype html')
+
+
+def test_summarize_adds_backlink_to_original_video(tmp_path: Path):
+    (tmp_path / 'meta.json').write_text(
+        json.dumps({'id': 'x', 'title': 'My <Video>', 'url': 'https://youtu.be/x?a=1&b=2'})
+    )
+    out = summarize(
+        _transcript(tmp_path),
+        tmp_path,
+        agent_cmd="printf '<!DOCTYPE html><html><body><h1>hi</h1></body></html>'",
+    )
+    saved = out.read_text()
+    assert '<body>\n<p class="backlink">▶ <a href="https://youtu.be/x?a=1&amp;b=2">My &lt;Video&gt;</a></p>' in saved
+    # still a valid page around the injected link
+    assert saved.lower().startswith('<!doctype html')
+    assert saved.lower().endswith('</html>')
 
 
 def test_summarize_accepts_agent_written_file(tmp_path: Path):
