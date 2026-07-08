@@ -1,3 +1,4 @@
+import shlex
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,21 @@ def test_summarize_writes_html(tmp_path: Path):
     out = summarize(_transcript(tmp_path), tmp_path, agent_cmd="printf '<!DOCTYPE html><html></html>'")
     assert out.name == 'summary.html'
     assert out.read_text().lower().startswith('<!doctype html')
+
+
+def test_summarize_accepts_agent_written_file(tmp_path: Path):
+    # the default claude command writes the target file itself via its Write tool
+    script = f'printf "<!DOCTYPE html><html></html>" > "{tmp_path}/summary.html"; echo saved'
+    out = summarize(_transcript(tmp_path), tmp_path, agent_cmd=f'sh -c {shlex.quote(script)}')
+    assert out.read_text().lower().startswith('<!doctype html')
+
+
+def test_summarize_failed_run_removes_stale_summary(tmp_path: Path):
+    # a broken leftover file must not survive a failed regeneration as "done"
+    (tmp_path / 'summary.html').write_text('Execution error')
+    with pytest.raises(RuntimeError, match='did not return HTML'):
+        summarize(_transcript(tmp_path), tmp_path, agent_cmd="printf 'still not html'")
+    assert not (tmp_path / 'summary.html').exists()
 
 
 def test_summarize_rejects_non_html_output(tmp_path: Path):

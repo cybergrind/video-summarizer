@@ -119,13 +119,16 @@ It reads/writes the same `out/<video-id>/` directory as the CLI.
 
 ## Custom agent / harness
 
-By default the transcript is summarized by `claude -p`. To use a different agent
-or harness, pass `--agent-cmd`. The transcript is sent on **stdin** and the
-command must print the HTML to **stdout**:
+By default the transcript is summarized by headless claude, restricted to a
+single pre-approved Write tool so it saves `summary.html` itself (a bare
+`claude -p` sometimes tries tools it has no permission for and dies with
+`Execution error`). To use a different agent or harness, pass `--agent-cmd`.
+The prompt (including the target file path) + transcript are sent on **stdin**;
+the command either writes the target file or prints the HTML to **stdout**:
 
 ```bash
-# any command that reads stdin and writes HTML to stdout
-uv run vsum <url> --agent-cmd 'claude -p'
+# any command that reads stdin and writes the target file or prints HTML
+uv run vsum <url> --agent-cmd 'claude -p --setting-sources "" --tools Write --allowedTools Write'
 uv run vsum <url> --agent-cmd 'my-agent --prompt-file video_summarizer/prompt.md'
 uv run vsum <url> --agent-cmd 'ollama run llama3'
 ```

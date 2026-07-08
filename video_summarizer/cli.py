@@ -42,7 +42,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--agent-cmd',
         default=DEFAULT_AGENT_CMD,
-        help=f'custom summarizer command; transcript on stdin, HTML on stdout (default: {DEFAULT_AGENT_CMD!r})',
+        help='custom summarizer command; prompt + transcript on stdin, writes the target file '
+        f'or prints HTML to stdout (default: {DEFAULT_AGENT_CMD!r})',
     )
     parser.add_argument(
         '--agent-timeout',

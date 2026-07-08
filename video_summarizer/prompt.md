@@ -26,10 +26,13 @@ different depths.
    readable.
 
 Requirements:
-- Output ONLY the HTML, starting with `<!DOCTYPE html>`. No markdown fences, no
-  commentary before or after.
+- Save the finished page with the Write tool to the exact target file given
+  below, overwriting it if it exists. Do not write any other file. If the Write
+  tool is unavailable or the write is denied, print ONLY the raw HTML to stdout
+  instead — starting with `<!DOCTYPE html>`, no markdown fences, no commentary.
+- The document must start with `<!DOCTYPE html>`.
 - Include minimal inline `<style>` so the page is pleasant to read (readable font,
   sane width, styled `<mark>`).
 - Preserve timestamps accurately from the transcript.
 
-Transcript follows below.
+The target file and transcript follow below.
