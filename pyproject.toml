@@ -23,6 +23,7 @@ dependencies = [
 [project.scripts]
 vsum = 'video_summarizer.cli:main'
 vsum-web = 'video_summarizer.webapp:main'
+vsum-recommend = 'video_summarizer.recommend:main'
 
 # installed with: uv sync
 [dependency-groups]

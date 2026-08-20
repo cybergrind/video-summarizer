@@ -40,15 +40,27 @@ def _base_args(cookies_from_browser: str) -> list[str]:
         cookies_from_browser,
         '--remote-components',
         'ejs:github',
+        # Media and metadata are always fetched directly; an empty --proxy makes
+        # yt-dlp ignore HTTP(S)_PROXY/ALL_PROXY. The curator's region search
+        # appends its own --proxy afterwards (last one wins), downloads never do.
+        '--proxy',
+        '',
     ]
 
 
-def _probe(url: str, cookies_from_browser: str) -> tuple[str, str]:
-    """Return (video_id, title) from yt-dlp metadata, without downloading."""
-    cmd = [*_base_args(cookies_from_browser), '--skip-download', '--print', '%(id)s\t%(title)s', url]
-    out = run(cmd).stdout.strip()
-    video_id, _, title = out.partition('\t')
-    return video_id, title or video_id
+PROBE_FMT = '%(id)s\t%(title)s\t%(upload_date)s\t%(channel)s'
+
+
+def _probe(url: str, cookies_from_browser: str) -> tuple[str, str, str | None, str | None]:
+    """Return (video_id, title, upload_date, channel) from yt-dlp metadata,
+    without downloading. upload_date is YYYYMMDD; it and channel are None when
+    yt-dlp reports them as NA. Callers may unpack just the first two."""
+    cmd = [*_base_args(cookies_from_browser), '--skip-download', '--print', PROBE_FMT, url]
+    parts = run(cmd).stdout.strip().split('\t')
+    parts += [''] * (4 - len(parts))
+    video_id, title, upload_date, channel = parts[:4]
+    na = lambda v: None if v in ('', 'NA') else v  # noqa: E731
+    return video_id, title or video_id, na(upload_date), na(channel)
 
 
 def slugify(title: str, limit: int = SLUG_MAX) -> str:
@@ -79,13 +91,14 @@ def download_audio(
     Uses yt-dlp with cookies from the browser, per the yt-dlp
     `--cookies-from-browser` spec (default: brave via the GNOME keyring). Skips
     work if the audio already exists, unless `force` is set. Accepts any URL
-    yt-dlp accepts. Records the video title in meta.json for the web UI.
+    yt-dlp accepts. Records the title, upload date (YYYYMMDD) and channel in meta.json for the web UI.
     """
     log.info('Resolving %s', url)
-    video_id, title = _probe(url, cookies_from_browser)
+    video_id, title, upload_date, channel = _probe(url, cookies_from_browser)
     run_dir = run_dir_for(out_root, video_id, title)
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / META_NAME).write_text(json.dumps({'id': video_id, 'title': title, 'url': url}, ensure_ascii=False))
+    meta = {'id': video_id, 'title': title, 'url': url, 'upload_date': upload_date, 'channel': channel}
+    (run_dir / META_NAME).write_text(json.dumps(meta, ensure_ascii=False))
     audio = run_dir / AUDIO_NAME
 
     if audio.exists() and not force:

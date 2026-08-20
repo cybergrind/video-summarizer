@@ -97,7 +97,7 @@ Re-running is cheap: each stage skips work whose artifact already exists. Use
 
 ## Web UI
 
-A small FastAPI app to queue URLs and browse summaries:
+A FastAPI app with a two-pane browser over everything under `out/`:
 
 ```bash
 uv run vsum-web                         # serves on http://0.0.0.0:8101 (GPU by default)
@@ -105,19 +105,49 @@ uv run vsum-web --whisper-device cpu    # CPU transcription
 uv run vsum-web --port 9000 --out ./out
 ```
 
-- **+** button — paste a video URL; it's queued and processed in the background.
-- The list **auto-refreshes** (polls every few seconds). Each row shows the
-  video's real title (from yt-dlp) and one of three states:
-  - **done** — click the title to open its `summary.html`
-  - **processing…** — transcription/summarization is running (summaries take a
-    couple of minutes)
-  - **failed** — something went wrong; click **⟳** to retry (it resumes from the
-    failed step — download/transcript are cached)
-- **✕** deletes a video. Steps are logged to the server console; a failed job is
-  logged with a clear error instead of writing a broken summary, and the
-  summarizer is killed if it overruns `--agent-timeout` (default 600s).
+- **Left pane** (collapsible, `⌘/`): a filter box, **Mine** (videos you queued
+  with **+**) and **Runs** (curator runs, newest first, `summarized/picked`
+  counter). Each run expands to its **Digest** and its picks ordered by
+  priority; every row shows a status dot (done / pending / processing /
+  failed), channel, age of the video and duration.
+- **Right pane**: breadcrumb, artifact tabs (**Summary · Transcript · Audio ·
+  Meta · Curator · Segments · Audio info · Files**; runs get **Digest · Picks ·
+  Profile · Files**), a strip with channel / upload age / views / priority /
+  the curator's reason, and actions: ▶ open on YouTube, ↗ raw file, ⟳ retry
+  (resumes from the failed step), ✕ delete.
+- Hash-routed (`#/agents/<run>/<item>/<file>`), so reload and back/forward keep
+  your place; the tree refreshes every 5 s without losing the selection.
 
-It reads/writes the same `out/<video-id>-<title-slug>/` directory as the CLI.
+API: `GET /api/nav` (the tree), `GET /api/ls?path=` (safe file listing),
+`GET/POST /api/videos`, `POST /api/videos/{id}/retry`, `DELETE /api/videos/{id}`,
+`GET /api/manifest` + `POST /api/feedback/events` (phone sync, see below).
+Files are served read-only under `/out/`.
+
+## Curator and listen queue
+
+`vsum-recommend` builds a daily listening digest: it reads your YouTube history
+and local summaries into `profile.md`, collects fresh candidates
+(`:ytrec`, `:ytsubs`, Google-Trends topics for `--geo`), ranks them with
+`claude -p` (`recommend_prompts/rank.md`), downloads audio for **all** picks
+first, then transcribes/summarizes them in priority order and finally runs an
+**assessment** step per summary (`recommend_prompts/assess.md`) that can
+`boost`, `demote`, `keep` or `skip` an item based on its content and on what
+you already listened to or rated. Everything is cached per run directory:
+
+```bash
+uv run vsum-recommend --summarize 14                      # new run out/agents/<date>-<hex>/
+uv run vsum-recommend --run out/agents/2026-08-20-d529 --summarize 14   # resume
+VSUM_PROXY='socks5h://user:pass@host:port' uv run vsum-recommend        # region search via proxy
+```
+
+Each pick lives in `out/agents/<run>/<id>-<slug>/` with the usual artifacts
+plus `curator.json` (`priority`, `channel`, `reason`, `assessed{verdict,
+priority, reason}`). `GET /api/manifest` lists every item that has audio
+(summarized or not) with its effective priority and verdict, minus items you
+finished or skipped; the Android app in `android/` syncs from it and posts
+`progress / finished / skip / rating / note` events to
+`POST /api/feedback/events` (stored in `out/feedback/events.jsonl`). See
+`android/README.md` and `guides/listen-queue-plan.html` for the design.
 
 ## Docker
 

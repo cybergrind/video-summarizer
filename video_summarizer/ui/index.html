@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>video-summarizer</title>
+<style>
+  :root {
+    --bg: #fff; --bg-side: #f7f7f8; --bg-hover: #ececef; --bg-active: #e3e8f5;
+    --fg: #1c1c1e; --fg-2: #6b6b70; --fg-3: #9a9aa0; --line: #e4e4e7; --accent: #2f5fd8;
+    --ok: #2e9e5b; --warn: #d08a00; --err: #d2402e; --run: #3d7be8;
+    --side-w: 320px; --radius: 7px; --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141416; --bg-side: #1b1b1f; --bg-hover: #26262b; --bg-active: #25304a;
+            --fg: #ececef; --fg-2: #a0a0a8; --fg-3: #6f6f78; --line: #2a2a30; --accent: #7ea2ff; }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { font: 14px/1.45 var(--font); color: var(--fg); background: var(--bg); display: flex; overflow: hidden; }
+  button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+  a { color: var(--accent); }
+
+  /* ---------- sidebar ---------- */
+  aside { width: var(--side-w); flex: none; background: var(--bg-side); border-right: 1px solid var(--line);
+          display: flex; flex-direction: column; transition: margin-left .2s ease; }
+  body.collapsed aside { margin-left: calc(-1 * var(--side-w)); }
+  .side-head { display: flex; align-items: center; gap: .4rem; padding: .7rem .6rem .5rem .8rem; }
+  .side-head h1 { font-size: .95rem; font-weight: 600; margin: 0; flex: 1; letter-spacing: .01em; }
+  .ibtn { width: 1.8rem; height: 1.8rem; border-radius: 6px; display: inline-grid; place-items: center;
+          color: var(--fg-2); font-size: 1rem; line-height: 1; }
+  .ibtn:hover { background: var(--bg-hover); color: var(--fg); }
+  .search { margin: 0 .6rem .4rem .8rem; }
+  .search input { width: 100%; padding: .4rem .6rem; border: 1px solid var(--line); border-radius: var(--radius);
+                  background: var(--bg); color: var(--fg); font: inherit; font-size: .85rem; outline: none; }
+  .search input:focus { border-color: var(--accent); }
+  .tree { flex: 1; overflow-y: auto; padding: 0 .4rem .8rem .4rem; }
+  .sec { margin-top: .6rem; }
+  .sec-head { display: flex; align-items: center; gap: .35rem; padding: .3rem .4rem; width: 100%; text-align: left;
+              font-size: .72rem; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--fg-2);
+              border-radius: 6px; }
+  .sec-head:hover { background: var(--bg-hover); }
+  .sec-head .n { margin-left: auto; font-weight: 500; color: var(--fg-3); }
+  .chev { display: inline-block; width: .9rem; color: var(--fg-3); transition: transform .15s; font-size: .7rem; }
+  .open > .sec-head .chev, .open > .run-head .chev { transform: rotate(90deg); }
+  .sec:not(.open) > .sec-body, .run:not(.open) > .run-body { display: none; }
+
+  .run { margin: .15rem 0 .15rem .2rem; }
+  .run-head { display: flex; align-items: center; gap: .35rem; width: 100%; text-align: left; padding: .3rem .4rem;
+              border-radius: 6px; font-size: .85rem; }
+  .run-head:hover { background: var(--bg-hover); }
+  .run-head .name { font-weight: 600; }
+  .run-head .n { margin-left: auto; font-size: .72rem; color: var(--fg-3); }
+  .run-body { margin-left: .6rem; border-left: 1px solid var(--line); padding-left: .3rem; }
+
+  .node { display: flex; gap: .5rem; align-items: flex-start; width: 100%; text-align: left; padding: .35rem .5rem;
+          border-radius: 6px; color: var(--fg); text-decoration: none; }
+  .node:hover { background: var(--bg-hover); }
+  .node.active { background: var(--bg-active); }
+  .node .dot { flex: none; width: .5rem; height: .5rem; border-radius: 50%; margin-top: .45rem; background: var(--fg-3); }
+  .node.done .dot { background: var(--ok); }
+  .node.processing .dot { background: var(--run); box-shadow: 0 0 0 3px color-mix(in srgb, var(--run) 25%, transparent); }
+  .node.failed .dot { background: var(--err); }
+  .node.pending .dot { background: var(--warn); }
+  .node .t { flex: 1; min-width: 0; }
+  .node .title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+                 font-size: .86rem; line-height: 1.3; }
+  .node:not(.done) .title { color: var(--fg-2); }
+  .node .sub { font-size: .72rem; color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+               margin-top: .1rem; }
+  .node.digest .title { font-weight: 500; }
+  .node.digest .dot { background: transparent; border: 1.5px solid var(--fg-3); }
+  .empty { color: var(--fg-3); font-size: .82rem; padding: .3rem .6rem; }
+  .hidden { display: none !important; }
+
+  /* ---------- main ---------- */
+  main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .top { display: flex; align-items: center; gap: .5rem; padding: .5rem .8rem; border-bottom: 1px solid var(--line);
+         min-height: 3rem; }
+  .crumbs { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: .4rem; overflow: hidden; }
+  .crumbs .c { color: var(--fg-2); font-size: .82rem; white-space: nowrap; }
+  .crumbs .c a { color: inherit; text-decoration: none; }
+  .crumbs .c a:hover { text-decoration: underline; }
+  .crumbs .sep { color: var(--fg-3); font-size: .8rem; }
+  .crumbs .cur { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .actions { display: flex; gap: .2rem; }
+  .actions .ibtn.danger:hover { color: var(--err); }
+  .actions .ibtn.primary:hover { color: var(--accent); }
+  .subbar { display: flex; align-items: center; gap: .2rem; padding: .3rem .8rem 0; border-bottom: 1px solid var(--line);
+            overflow-x: auto; }
+  .tab { padding: .4rem .7rem; border-bottom: 2px solid transparent; font-size: .85rem; color: var(--fg-2);
+         white-space: nowrap; border-radius: 4px 4px 0 0; }
+  .tab:hover { color: var(--fg); background: var(--bg-hover); }
+  .tab.active { color: var(--fg); border-bottom-color: var(--accent); }
+  .tab .k { color: var(--fg-3); font-size: .72rem; margin-left: .3rem; }
+  .meta-row { display: flex; flex-wrap: wrap; gap: .3rem 1rem; padding: .45rem .9rem; font-size: .78rem; color: var(--fg-2);
+              border-bottom: 1px solid var(--line); }
+  .meta-row b { color: var(--fg); font-weight: 500; }
+  .meta-row .reason { flex-basis: 100%; color: var(--fg-2); font-style: italic; }
+  .content { flex: 1; min-height: 0; position: relative; }
+  .content iframe { width: 100%; height: 100%; border: 0; background: #fff; }
+  .content pre { margin: 0; height: 100%; overflow: auto; padding: 1rem 1.2rem; font: .8rem/1.5 var(--mono);
+                 white-space: pre-wrap; word-break: break-word; }
+  .content .pad { padding: 1.2rem; overflow: auto; height: 100%; }
+  .content audio { width: 100%; max-width: 40rem; }
+  .welcome { height: 100%; display: grid; place-items: center; color: var(--fg-3); text-align: center; }
+  .welcome h2 { font-weight: 500; color: var(--fg-2); margin: 0 0 .3rem; }
+  .files { width: 100%; border-collapse: collapse; font-size: .85rem; }
+  .files td { padding: .4rem .5rem; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  .files td:first-child { width: 100%; white-space: normal; }
+  .files td.r { color: var(--fg-3); text-align: right; font-size: .78rem; font-variant-numeric: tabular-nums; }
+  .files a { text-decoration: none; }
+  .files a:hover { text-decoration: underline; }
+  .toast { position: absolute; bottom: 1rem; left: 50%; transform: translateX(-50%); background: var(--fg); color: var(--bg);
+           padding: .5rem .9rem; border-radius: 999px; font-size: .82rem; opacity: 0; transition: opacity .2s; pointer-events: none; }
+  .toast.show { opacity: .92; }
+  @media (max-width: 760px) {
+    aside { position: fixed; inset: 0 auto 0 0; z-index: 10; box-shadow: 0 0 30px rgba(0,0,0,.2); }
+    body:not(.collapsed) aside { margin-left: 0; }
+  }
+</style>
+</head>
+<body>
+<aside>
+  <div class="side-head">
+    <button class="ibtn" id="collapse" title="Hide sidebar (⌘/)">⟨</button>
+    <h1>video-summarizer</h1>
+    <button class="ibtn" id="add" title="Add a video URL">+</button>
+  </div>
+  <div class="search"><input id="q" type="search" placeholder="Filter by title, channel, topic…" autocomplete="off"></div>
+  <div class="tree" id="tree"><div class="empty">Loading…</div></div>
+</aside>
+<main>
+  <div class="top">
+    <button class="ibtn hidden" id="expand" title="Show sidebar (⌘/)">☰</button>
+    <div class="crumbs" id="crumbs"></div>
+    <div class="actions" id="actions"></div>
+  </div>
+  <div class="subbar hidden" id="tabs"></div>
+  <div class="meta-row hidden" id="meta"></div>
+  <div class="content" id="content">
+    <div class="welcome"><div><h2>Nothing selected</h2>Pick a summary or a run digest on the left.</div></div>
+  </div>
+  <div class="toast" id="toast"></div>
+</main>
+<script>
+'use strict';
+const $ = (s, r = document) => r.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const enc = p => p.split('/').map(encodeURIComponent).join('/');
+
+// ---------------------------------------------------------------- state
+const state = { nav: { mine: [], runs: [] }, open: new Set(JSON.parse(localStorage.openNodes || '["mine","runs"]')),
+                filter: '', route: null, firstLoad: true };
+const saveOpen = () => localStorage.openNodes = JSON.stringify([...state.open]);
+const toggle = k => { state.open.has(k) ? state.open.delete(k) : state.open.add(k); saveOpen(); renderTree(); };
+
+// Artifact tabs, in display order: [file, label, how to render]
+const TABS = [
+  ['summary.html', 'Summary', 'html'], ['transcript.txt', 'Transcript', 'text'], ['audio.mp3', 'Audio', 'audio'],
+  ['meta.json', 'Meta', 'json'], ['curator.json', 'Curator', 'json'], ['transcript.json', 'Segments', 'json'],
+  ['audio.json', 'Audio info', 'json'], ['*', 'Files', 'files'],
+];
+const RUN_TABS = [['digest.html', 'Digest', 'html'], ['picks.json', 'Picks', 'json'], ['profile.md', 'Profile', 'text'],
+  ['*', 'Files', 'files']];
+
+// ---------------------------------------------------------------- helpers
+const fmtDur = s => { if (!s) return ''; s = Math.round(s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+  return h ? `${h}h ${String(m).padStart(2, '0')}m` : `${m} min`; };
+const fmtViews = n => n == null ? '' : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'K' : String(n);
+const fmtBytes = n => n == null ? '' : n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+const fmtDate = iso => iso ? new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
+const fmtYmd = s => s && s.length === 8 ? `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6)}` : (s || '');
+// @age-start
+// Pure (tested by tests/ui/age.test.mjs): human age of a video. `published` is
+// YYYYMMDD (yt-dlp upload_date, may be "NA"/null); `fallbackIso` an ISO date
+// used only when `published` is absent. Returns '' when neither is usable.
+function age(published, fallbackIso, now = new Date()) {
+  let t = null;
+  if (/^\d{8}$/.test(published || '')) t = new Date(+published.slice(0, 4), +published.slice(4, 6) - 1, +published.slice(6));
+  else if (fallbackIso) t = new Date(fallbackIso);
+  if (!t || isNaN(t)) return '';
+  const m = Math.max(0, Math.floor((now - t) / 60000)), h = Math.floor(m / 60), d = Math.floor(h / 24);
+  if (m < 1) return 'just now';
+  if (m < 60) return `${m}m ago`;
+  if (h < 24) return `${h}h ago`;
+  if (d < 14) return `${d}d ago`;
+  if (d < 56) return `${Math.floor(d / 7)}w ago`;
+  if (d < 365) return `${Math.max(1, Math.floor(d / 30.4375))}mo ago`;
+  return `${Math.floor(d / 365)}y ago`;
+}
+// @age-end
+const runLabel = name => { const m = name.match(/^(\d{4}-\d{2}-\d{2})(?:-(\w+))?$/);
+  return m ? new Date(m[1]).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }) + (m[2] ? ` · ${m[2]}` : '') : name; };
+const matches = it => { const q = state.filter; if (!q) return true;
+  return [it.title, it.channel, it.topic, it.id].some(v => v && v.toLowerCase().includes(q)); };
+function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2200); }
+
+// ---------------------------------------------------------------- sidebar
+function nodeHtml(it, runPath) {
+  const sub = [it.channel, age(it.published, null), it.duration ? fmtDur(it.duration) : null, it.topic].filter(Boolean).join(' · ')
+    || (it.status === 'done' ? fmtDate(it.date) : it.status);
+  const active = state.route && state.route.dir === it.path ? ' active' : '';
+  return `<a class="node ${it.status}${active}" href="#/${enc(it.path)}" data-path="${esc(it.path)}">
+    <span class="dot" title="${esc(it.status)}"></span>
+    <span class="t"><span class="title">${esc(it.title)}</span><span class="sub">${esc(sub)}</span></span></a>`;
+}
+function renderTree() {
+  const { mine, runs } = state.nav;
+  const mineVis = mine.filter(matches);
+  let h = `<div class="sec${state.open.has('mine') || state.filter ? ' open' : ''}">
+    <button class="sec-head" data-toggle="mine"><span class="chev">▶</span>Mine<span class="n">${mineVis.length}</span></button>
+    <div class="sec-body">${mineVis.map(it => nodeHtml(it)).join('') || '<div class="empty">No videos yet — use + to add one.</div>'}</div></div>`;
+
+  const runsVis = runs.map(r => ({ ...r, vis: r.items.filter(matches) })).filter(r => !state.filter || r.vis.length);
+  h += `<div class="sec${state.open.has('runs') || state.filter ? ' open' : ''}">
+    <button class="sec-head" data-toggle="runs"><span class="chev">▶</span>Runs<span class="n">${runs.length}</span></button>
+    <div class="sec-body">`;
+  for (const r of runsVis) {
+    const done = r.items.filter(i => i.status === 'done').length;
+    const key = 'run:' + r.name;
+    const open = state.open.has(key) || state.filter || (state.route && state.route.dir.startsWith(r.path));
+    const dActive = state.route && state.route.dir === r.path ? ' active' : '';
+    h += `<div class="run${open ? ' open' : ''}">
+      <button class="run-head" data-toggle="${esc(key)}"><span class="chev">▶</span><span class="name">${esc(runLabel(r.name))}</span>
+        <span class="n" title="summarized / picked">${done}/${r.items.length}</span></button>
+      <div class="run-body">
+        <a class="node digest${dActive}" href="#/${enc(r.path)}"><span class="dot"></span>
+          <span class="t"><span class="title">Digest</span><span class="sub">${esc(r.name)} · ${esc(fmtDate(r.date))}</span></span></a>
+        ${r.vis.map(it => nodeHtml(it, r.path)).join('')}</div></div>`;
+  }
+  if (!runsVis.length) h += '<div class="empty">No curator runs.</div>';
+  h += '</div></div>';
+  $('#tree').innerHTML = h;
+  $('#tree').querySelectorAll('[data-toggle]').forEach(b => b.onclick = () => toggle(b.dataset.toggle));
+  if (state.firstLoad) { const a = $('#tree .node.active'); if (a) a.scrollIntoView({ block: 'center' }); state.firstLoad = false; }
+}
+
+// ---------------------------------------------------------------- routing
+// #/<dir path>[/<file>]  — dir is an item or a run directory; file selects the tab.
+function parseRoute() {
+  const raw = decodeURIComponent(location.hash.replace(/^#\/?/, '')).replace(/\/+$/, '');
+  if (!raw) return null;
+  const { mine, runs } = state.nav;
+  const all = [...mine.map(i => ({ kind: 'item', it: i, run: null })),
+    ...runs.flatMap(r => [{ kind: 'run', it: r, run: r }, ...r.items.map(i => ({ kind: 'item', it: i, run: r }))])];
+  // longest matching directory prefix wins
+  const hit = all.filter(n => raw === n.it.path || raw.startsWith(n.it.path + '/'))
+                 .sort((a, b) => b.it.path.length - a.it.path.length)[0];
+  if (!hit) return { dir: raw, file: null, kind: 'dir', it: null, run: null };
+  return { ...hit, dir: hit.it.path, file: raw.slice(hit.it.path.length + 1) || null };
+}
+function go(path) { location.hash = '#/' + enc(path); }
+
+// ---------------------------------------------------------------- main pane
+let currentJob = 0;
+function renderMain() {
+  const r = state.route;
+  const content = $('#content'), tabs = $('#tabs'), meta = $('#meta'), crumbs = $('#crumbs'), actions = $('#actions');
+  if (!r) {
+    crumbs.innerHTML = ''; actions.innerHTML = ''; tabs.classList.add('hidden'); meta.classList.add('hidden');
+    content.innerHTML = '<div class="welcome"><div><h2>Nothing selected</h2>Pick a summary or a run digest on the left.</div></div>';
+    document.title = 'video-summarizer'; return;
+  }
+  const it = r.it, tabDefs = r.kind === 'run' ? RUN_TABS : TABS;
+  const files = it ? it.files : [];
+  const avail = tabDefs.filter(([f]) => f === '*' || files.includes(f));
+  const defaultTab = avail[0] ? avail[0][0] : '*';
+  const tab = r.file && (files.includes(r.file) || r.file === '*') ? r.file : defaultTab;
+  const tabDef = tabDefs.find(([f]) => f === tab) || ['*', 'Files', 'files'];
+  const title = r.kind === 'run' ? runLabel(it.name) : it ? it.title : r.dir.split('/').pop();
+
+  // breadcrumbs
+  const c = [];
+  if (r.kind === 'run') c.push('<span class="c">Runs</span><span class="sep">›</span>');
+  else if (r.run) c.push(`<span class="c"><a href="#/${enc(r.run.path)}">${esc(runLabel(r.run.name))}</a></span><span class="sep">›</span>`);
+  else if (r.kind === 'item') c.push('<span class="c">Mine</span><span class="sep">›</span>');
+  c.push(`<span class="cur" title="${esc(title)}">${esc(title)}</span>`);
+  crumbs.innerHTML = c.join('');
+  document.title = `${title} — video-summarizer`;
+
+  // actions
+  let a = '';
+  if (it && it.url) a += `<a class="ibtn primary" href="${esc(it.url)}" target="_blank" rel="noopener" title="Open on YouTube">▶</a>`;
+  if (tab !== '*') a += `<a class="ibtn" href="/out/${enc(r.dir)}/${enc(tab)}" target="_blank" rel="noopener" title="Open raw file in new tab">↗</a>`;
+  if (r.kind === 'item' && it.status !== 'done' && it.status !== 'processing' && !r.run)
+    a += `<button class="ibtn primary" id="retry" title="Retry summarization">⟳</button>`;
+  if (r.kind === 'item' && !r.run) a += `<button class="ibtn danger" id="del" title="Delete this video">✕</button>`;
+  actions.innerHTML = a;
+  const retry = $('#retry'); if (retry) retry.onclick = async () => { retry.disabled = true;
+    await fetch(`/api/videos/${encodeURIComponent(it.id)}/retry`, { method: 'POST' }); toast('Retry queued'); loadNav(); };
+  const del = $('#del'); if (del) del.onclick = async () => { if (!confirm(`Delete "${it.title}"?`)) return;
+    await fetch(`/api/videos/${encodeURIComponent(it.id)}`, { method: 'DELETE' }); location.hash = ''; loadNav(); };
+
+  // tabs
+  tabs.classList.remove('hidden');
+  tabs.innerHTML = avail.map(([f, label]) => `<button class="tab${f === tab ? ' active' : ''}" data-f="${esc(f)}">${label}</button>`).join('');
+  tabs.querySelectorAll('.tab').forEach(b => b.onclick = () => go(r.dir + '/' + b.dataset.f));
+
+  // meta strip (curator picks)
+  if (it && r.kind === 'item' && (it.channel || it.views != null || it.published || it.reason)) {
+    meta.classList.remove('hidden');
+    meta.innerHTML = [
+      it.channel && `<span><b>${esc(it.channel)}</b></span>`,
+      it.published && `<span title="published ${esc(fmtYmd(it.published))}">${esc(age(it.published, null) || fmtYmd(it.published))}</span>`,
+      it.duration && `<span>${esc(fmtDur(it.duration))}</span>`,
+      it.views != null && `<span>${esc(fmtViews(it.views))} views</span>`,
+      it.topic && `<span>#${esc(it.topic)}</span>`,
+      it.priority != null && `<span>priority <b>${esc(it.priority)}</b></span>`,
+      it.status !== 'done' && `<span>status <b>${esc(it.status)}</b></span>`,
+      it.reason && `<span class="reason">${esc(it.reason)}</span>`,
+    ].filter(Boolean).join('');
+  } else meta.classList.add('hidden');
+
+  renderContent(r.dir, tab, tabDef[2]);
+}
+
+async function renderContent(dir, file, how) {
+  const content = $('#content'), job = ++currentJob;
+  const raw = `/out/${enc(dir)}/${enc(file)}`;
+  if (how === 'html') { content.innerHTML = `<iframe src="${raw}" title="${esc(file)}"></iframe>`; return; }
+  if (how === 'audio') { content.innerHTML = `<div class="pad"><audio controls preload="metadata" src="${raw}"></audio></div>`; return; }
+  content.innerHTML = '<div class="pad empty">Loading…</div>';
+  if (how === 'files') {
+    const rows = await (await fetch(`/api/ls?path=${encodeURIComponent(dir)}`)).json();
+    if (job !== currentJob) return;
+    content.innerHTML = `<div class="pad"><table class="files">${rows.map(e => {
+      const href = e.kind === 'dir' ? `#/${enc(e.path)}` : `#/${enc(dir)}/${enc(e.name)}`;
+      const rawLink = e.kind === 'dir' ? '' : `<a href="/out/${enc(e.path)}" target="_blank" rel="noopener">raw ↗</a>`;
+      return `<tr><td><a href="${href}">${esc(e.name)}${e.kind === 'dir' ? '/' : ''}</a></td><td class="r">${fmtBytes(e.bytes)}</td>
+        <td class="r">${esc(fmtDate(e.mtime))}</td><td class="r">${rawLink}</td></tr>`; }).join('')}</table></div>`;
+    return;
+  }
+  const resp = await fetch(raw);
+  if (job !== currentJob) return;
+  if (!resp.ok) { content.innerHTML = `<div class="pad empty">HTTP ${resp.status} for ${esc(file)}</div>`; return; }
+  let text = await resp.text();
+  if (how === 'json' && file.endsWith('.json')) { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch (e) {} }
+  if (job !== currentJob) return;
+  content.innerHTML = `<pre>${esc(text)}</pre>`;
+}
+
+// ---------------------------------------------------------------- wiring
+async function loadNav() {
+  try { state.nav = await (await fetch('/api/nav', { cache: 'no-store' })).json(); }
+  catch (e) { return; }
+  const prev = state.route && JSON.stringify([state.route.dir, state.route.file, state.route.it && state.route.it.status, state.route.it && state.route.it.files]);
+  state.route = parseRoute();
+  renderTree();
+  const now = state.route && JSON.stringify([state.route.dir, state.route.file, state.route.it && state.route.it.status, state.route.it && state.route.it.files]);
+  if (prev !== now) renderMain();
+}
+window.addEventListener('hashchange', () => { state.route = parseRoute(); renderTree(); renderMain(); });
+
+function setCollapsed(v) { document.body.classList.toggle('collapsed', v); $('#expand').classList.toggle('hidden', !v);
+  localStorage.sideCollapsed = v ? '1' : ''; }
+$('#collapse').onclick = () => setCollapsed(true);
+$('#expand').onclick = () => setCollapsed(false);
+setCollapsed(localStorage.sideCollapsed === '1' || (innerWidth < 760));
+document.addEventListener('keydown', e => { if ((e.metaKey || e.ctrlKey) && e.key === '/') { e.preventDefault(); setCollapsed(!document.body.classList.contains('collapsed')); } });
+$('#q').oninput = e => { state.filter = e.target.value.trim().toLowerCase(); renderTree(); };
+$('#add').onclick = async () => {
+  const url = prompt('Video URL to transcribe:'); if (!url) return;
+  await fetch('/api/videos', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }) });
+  toast('Queued'); state.open.add('mine'); saveOpen(); loadNav();
+};
+// on narrow screens, choosing something closes the drawer
+$('#tree').addEventListener('click', e => { if (e.target.closest('.node') && innerWidth < 760) setCollapsed(true); });
+loadNav();
+setInterval(loadNav, 5000);  // background jobs finish on their own; keep the tree fresh without losing the selection
+</script>
+</body>
+</html>

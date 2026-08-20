@@ -50,15 +50,22 @@ The generated HTML has three collapsible (`<details>`) sections:
 
 ```
 video_summarizer/
-  __init__.py
-  cli.py          # argument parsing + orchestration
-  download.py     # yt-dlp wrapper (cookies-from-browser brave)
-  transcribe.py   # whisper wrapper -> timestamped segments
-  summarize.py    # build prompt, call `claude -p`, write HTML
-  prompt.md       # the summarization prompt template
-  _run.py         # shared subprocess helper
-pyproject.toml
-README.md
+  cli.py             # vsum: argument parsing + orchestration
+  pipeline.py        # process(url): download -> transcribe -> summarize (cached per artifact)
+  download.py        # yt-dlp wrapper; meta.json {id,title,url,upload_date,channel}
+  transcribe.py      # whisper wrapper -> timestamped segments (CUDA, CPU fallback)
+  summarize.py       # build prompt, call `claude -p`, write HTML
+  prompt.md          # the summarization prompt template
+  webapp.py          # vsum-web: FastAPI API + /api/manifest + feedback events
+  nav.py             # /api/nav tree (Mine / Runs) and safe /api/ls listing
+  ui/index.html      # the single-file web UI (vanilla JS, hash-routed)
+  feedback.py        # events.jsonl append/dedupe, positions, retired ids, history
+  recommend.py       # vsum-recommend: candidates -> rank -> audio-first summarize -> assess -> digest
+  recommend_prompts/ # profile.md, rank.md, assess.md
+  _run.py            # shared subprocess helper
+android/             # Kotlin/Compose listen-queue app (see android/README.md)
+guides/              # plan (listen-queue-plan.html), playbook, handoff.md, comparisons
+tests/               # pytest; tests/ui/*.test.mjs run with `node --test tests/ui/*.test.mjs`
 ```
 
 ## Working agreements

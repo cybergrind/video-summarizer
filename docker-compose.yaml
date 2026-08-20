@@ -3,7 +3,7 @@ services:
     build: .
     image: video-summarizer
     user: '1000:1000'
-    restart: unless-stopped
+    restart: always
     command:
       - vsum-web
       - --whisper-model

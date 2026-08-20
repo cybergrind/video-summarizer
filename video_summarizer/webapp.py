@@ -9,10 +9,19 @@ from datetime import datetime
 from pathlib import Path
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from video_summarizer.feedback import (
+    append_events,
+    latest_positions,
+    load_events,
+    notes_by_video,
+    retired_ids,
+    validate_event,
+)
+from video_summarizer.nav import build_nav, list_dir
 from video_summarizer.pipeline import process
 from video_summarizer.summarize import looks_like_html
 
@@ -21,6 +30,10 @@ log = logging.getLogger(__name__)
 
 SUMMARY_HTML = 'summary.html'
 META_NAME = 'meta.json'
+AUDIO_NAME = 'audio.mp3'
+TRANSCRIPT_NAME = 'transcript.json'
+CURATOR_NAME = 'curator.json'
+AGENTS_DIR = 'agents'
 _TITLE_RE = re.compile(r'<title>(.*?)</title>', re.IGNORECASE | re.DOTALL)
 _TITLE_PREFIX = re.compile(r'^\s*Video Summary\s*[—:-]\s*', re.IGNORECASE)
 
@@ -95,6 +108,83 @@ def list_videos(out_root: Path, processing: set[str] | None = None) -> list[dict
     return sorted(videos, key=lambda v: v['mtime'], reverse=True)
 
 
+def _read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text())
+    except json.JSONDecodeError, OSError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _duration(run_dir: Path) -> float | None:
+    """Seconds from the last transcript segment (cheap; no ffprobe)."""
+    try:
+        segments = json.loads((run_dir / TRANSCRIPT_NAME).read_text())
+        return float(segments[-1]['end'])
+    except json.JSONDecodeError, OSError, KeyError, IndexError, TypeError, ValueError:
+        return None
+
+
+def _manifest_item(out_root: Path, run_dir: Path) -> dict | None:
+    """One playable agent item (meta.json + audio.mp3), or None. The summary is
+    optional: `summarized` is False until a valid summary.html exists (a stale
+    invalid one counts as not summarized). `priority` is the effective priority
+    (assessed if present, else the ranker's); `ranker_priority` is the original."""
+    summary, meta, audio = run_dir / SUMMARY_HTML, run_dir / META_NAME, run_dir / AUDIO_NAME
+    if not (meta.is_file() and audio.is_file()):
+        return None
+    summarized = summary.is_file() and looks_like_html(summary.read_text(errors='ignore'))
+    info = _read_json(meta)
+    curator = _read_json(run_dir / CURATOR_NAME)
+    assessed = curator.get('assessed') if isinstance(curator.get('assessed'), dict) else {}
+    ranker_priority = curator.get('priority')
+    path = run_dir.relative_to(out_root).as_posix()
+    return {
+        'id': info.get('id') or run_dir.name.split('-')[0],
+        'path': path,
+        'run': run_dir.parent.name,
+        'topic': curator.get('topic'),
+        'priority': assessed.get('priority', ranker_priority) if assessed else ranker_priority,
+        'ranker_priority': ranker_priority,
+        'verdict': assessed.get('verdict'),
+        'assess_reason': assessed.get('reason'),
+        'reason': curator.get('reason'),
+        'summarized': summarized,
+        'title': _title(run_dir),
+        'channel': curator.get('channel') or info.get('channel'),
+        'views': curator.get('view_count'),
+        'published': curator.get('upload_date') or info.get('upload_date'),
+        'duration': _duration(run_dir) or curator.get('duration'),
+        'bytes': audio.stat().st_size,
+        'audio_url': f'/out/{path}/{AUDIO_NAME}',
+        'transcript_url': f'/out/{path}/{TRANSCRIPT_NAME}',
+        'summary_url': f'/out/{path}/{SUMMARY_HTML}',
+        'position_s': 0,
+        'notes': [],
+    }
+
+
+def list_manifest(out_root: Path) -> list[dict]:
+    """Items under out/agents/*/*/ with meta + audio (summary optional, see
+    `summarized`), minus finished/skipped ones, joined with the latest progress
+    position and note texts. Newest run first; within a run, directory order."""
+    agents = out_root / AGENTS_DIR
+    if not agents.is_dir():
+        return []
+    events = load_events(out_root)
+    retired, positions, notes = retired_ids(events), latest_positions(events), notes_by_video(events)
+    items = []
+    for run in sorted((d for d in agents.iterdir() if d.is_dir()), key=lambda d: d.name, reverse=True):
+        for run_dir in sorted(d for d in run.iterdir() if d.is_dir()):
+            item = _manifest_item(out_root, run_dir)
+            if item is None or item['id'] in retired:
+                continue
+            item['position_s'] = positions.get(item['id'], 0)
+            item['notes'] = notes.get(item['id'], [])
+            items.append(item)
+    return items
+
+
 def _resolve_run_dir(out_root: Path, video_id: str) -> Path:
     """Resolve out_root/<video_id>, rejecting anything that escapes out_root."""
     run_dir = (out_root / video_id).resolve()
@@ -156,9 +246,32 @@ def create_app(out_root: Path, runner: Callable[[str], object] | None = None) ->
             shutil.rmtree(run_dir)
         return {'status': 'deleted', 'id': video_id}
 
+    @app.get('/api/manifest')
+    def get_manifest(device: str = '') -> list[dict]:
+        return list_manifest(out_root)
+
+    @app.post('/api/feedback/events')
+    def post_events(events: list[dict]) -> dict:
+        for event in events:
+            if (error := validate_event(event)) is not None:
+                raise HTTPException(status_code=422, detail=error)
+        return {'accepted': append_events(out_root, events)}
+
+    @app.get('/api/nav')
+    def get_nav() -> dict:
+        return build_nav(out_root, processing, _title)
+
+    @app.get('/api/ls')
+    def get_ls(path: str = '') -> list[dict]:
+        return list_dir(out_root, path)
+
+    @app.get('/browse/{path:path}')
+    def browse(path: str = '') -> RedirectResponse:
+        return RedirectResponse(f'/#/{path}')
+
     @app.get('/', response_class=HTMLResponse)
     def index() -> str:
-        return INDEX_HTML
+        return UI_HTML.read_text()
 
     # Serve the generated artifacts so the list can link to each summary.html.
     app.mount('/out', StaticFiles(directory=out_root), name='out')
@@ -188,88 +301,4 @@ def main() -> None:
     uvicorn.run(create_app(args.out, runner=runner), host=args.host, port=args.port)
 
 
-INDEX_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>video-summarizer</title>
-<style>
-  body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
-  header { display: flex; align-items: center; gap: .75rem; }
-  h1 { font-size: 1.4rem; margin: 0; flex: 1; }
-  button { cursor: pointer; }
-  #add { font-size: 1.4rem; width: 2.2rem; height: 2.2rem; border-radius: 50%; border: 1px solid #ccc; }
-  ul { list-style: none; padding: 0; }
-  li { display: flex; align-items: center; gap: .75rem; padding: .6rem 0; border-bottom: 1px solid #eee; }
-  li a { flex: 1; text-decoration: none; color: inherit; }
-  li .name { flex: 1; }
-  li .date { color: #888; font-size: .85rem; }
-  li:not(.done) .name { color: #888; }
-  .badge { font-size: .7rem; text-transform: uppercase; letter-spacing: .04em;
-           border-radius: .5rem; padding: .05rem .4rem; margin-left: .4rem; }
-  .badge.processing { color: #06c; background: #e7f0ff; }
-  .badge.failed { color: #c0392b; background: #fdecea; }
-  .icon { border: none; background: none; cursor: pointer; font-size: 1.1rem; line-height: 1; }
-  .retry { color: #06c; }
-  .del { color: #c00; }
-  .empty { color: #888; }
-</style>
-</head>
-<body>
-<header>
-  <h1>Summaries</h1>
-  <button id="add" title="Add a video URL">+</button>
-</header>
-<ul id="list"><li class="empty">Loading…</li></ul>
-<script>
-function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
-async function load() {
-  const videos = await (await fetch('/api/videos', { cache: 'no-store' })).json();
-  const list = document.getElementById('list');
-  if (!videos.length) { list.innerHTML = '<li class="empty">No summaries yet.</li>'; return; }
-  list.innerHTML = '';
-  for (const v of videos) {
-    const li = document.createElement('li');
-    const id = encodeURIComponent(v.id);
-    const when = new Date(v.date).toLocaleString();
-    li.className = v.status;
-    if (v.status === 'done') {
-      li.innerHTML = `<a class="name" href="/out/${id}/summary.html">${esc(v.title)}</a>`;
-    } else if (v.status === 'processing') {
-      li.innerHTML = `<span class="name">${esc(v.title)}<span class="badge processing">processing…</span></span>`;
-    } else {
-      li.innerHTML = `<span class="name">${esc(v.title)}<span class="badge failed">failed</span></span>`
-        + `<button class="icon retry" title="Retry summarization">⟳</button>`;
-      li.querySelector('.retry').onclick = async (e) => {
-        e.target.disabled = true;
-        await fetch(`/api/videos/${id}/retry`, { method: 'POST' });
-        load();
-      };
-    }
-    li.insertAdjacentHTML('beforeend',
-      `<span class="date">${when}</span><button class="icon del" title="Delete">✕</button>`);
-    li.querySelector('.del').onclick = async () => {
-      if (!confirm(`Delete "${v.title}"?`)) return;
-      await fetch('/api/videos/' + id, { method: 'DELETE' });
-      load();
-    };
-    list.appendChild(li);
-  }
-}
-document.getElementById('add').onclick = async () => {
-  const url = prompt('Video URL to transcribe:');
-  if (!url) return;
-  await fetch('/api/videos', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url }),
-  });
-  load();
-};
-load();
-// Processing happens in the background; poll so finished summaries appear on their own.
-setInterval(load, 5000);
-</script>
-</body>
-</html>
-"""
+UI_HTML = Path(__file__).with_name('ui') / 'index.html'
