@@ -54,10 +54,10 @@ Pass any URL that yt-dlp accepts (YouTube, Vimeo, direct links, …):
 uv run vsum 'https://www.youtube.com/watch?v=NNvemNmCYbQ'
 ```
 
-This writes everything under `out/<video-id>/`:
+This writes everything under `out/<video-id>-<title-slug>/` (older `out/<video-id>/` dirs are reused as-is):
 
 ```
-out/<video-id>/
+out/<video-id>-<title-slug>/
   audio.mp3         # extracted audio
   transcript.json   # whisper segments (start, end, text)
   transcript.txt    # human-readable, with [mm:ss] timestamps
@@ -70,7 +70,7 @@ out/<video-id>/
 uv run vsum <url> [options]
 
   --out DIR              output root (default: ./out)
-  --whisper-model NAME   whisper model: tiny|base|small|medium|large (default: small)
+  --whisper-model NAME   whisper model: tiny|base|small|medium|large-v3|large-v3-turbo (default: large-v3-turbo)
   --whisper-cmd CMD      whisper CLI to invoke (default: whisper-ctranslate2)
   --whisper-device DEV   auto|cpu|cuda (default: cuda)
   --transcript-only      stop after transcription (no summary)
@@ -117,7 +117,7 @@ uv run vsum-web --port 9000 --out ./out
   logged with a clear error instead of writing a broken summary, and the
   summarizer is killed if it overruns `--agent-timeout` (default 600s).
 
-It reads/writes the same `out/<video-id>/` directory as the CLI.
+It reads/writes the same `out/<video-id>-<title-slug>/` directory as the CLI.
 
 ## Docker
 

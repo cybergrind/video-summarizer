@@ -174,7 +174,7 @@ def main() -> None:
     parser.add_argument('--host', default='0.0.0.0', help='interface to bind (default: 0.0.0.0, all)')
     parser.add_argument('--port', type=int, default=8101, help='port (default: 8101)')
     parser.add_argument('--out', type=Path, default=Path('out'), help='output root (default: ./out)')
-    parser.add_argument('--whisper-model', default='small', help='whisper model (default: small)')
+    parser.add_argument('--whisper-model', default='large-v3-turbo', help='whisper model (default: large-v3-turbo)')
     parser.add_argument('--whisper-device', default='cuda', help='auto|cpu|cuda (default: cuda)')
     args = parser.parse_args()
 

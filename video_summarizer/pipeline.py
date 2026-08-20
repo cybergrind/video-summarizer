@@ -16,7 +16,7 @@ def process(
     out_root: Path,
     *,
     cookies_from_browser: str = DEFAULT_COOKIES_FROM_BROWSER,
-    whisper_model: str = 'small',
+    whisper_model: str = 'large-v3-turbo',
     whisper_cmd: str = DEFAULT_WHISPER_CMD,
     whisper_device: str = 'cuda',
     agent_cmd: str = DEFAULT_AGENT_CMD,

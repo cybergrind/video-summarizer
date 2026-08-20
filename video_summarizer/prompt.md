@@ -1,6 +1,15 @@
 You are given a timestamped transcript of a video. Produce a single,
 self-contained HTML page (no external CSS or JS) that summarizes it.
 
+Output language: detect the language of the transcript. If it is English, write
+the page in English; if it is Russian, write it in Russian; for any other
+language, translate and write the whole page in English. This applies to every
+section, the `<summary>` titles, and the `<h3>` headings. When you translate,
+translate faithfully (the "exact phrases" below then means exact phrases rendered
+in the output language, not paraphrase), keep all timestamps as they are, and
+add one line right under the page title, before the first section, stating the
+source language, e.g. `<p class="note">Translated from Japanese.</p>`.
+
 The page MUST contain exactly three collapsible sections, each wrapped in a
 `<details>` element with a `<summary>` title. Order:
 

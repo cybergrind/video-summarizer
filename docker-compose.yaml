@@ -7,7 +7,7 @@ services:
     command:
       - vsum-web
       - --whisper-model
-      - ${WHISPER_MODEL:-small}
+      - ${WHISPER_MODEL:-large-v3-turbo}
       - --whisper-device
       - ${WHISPER_DEVICE:-cuda}
     # GPU: the nvidia runtime + NVIDIA_VISIBLE_DEVICES is used instead of

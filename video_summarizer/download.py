@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 from pathlib import Path
 
 from video_summarizer._run import run
@@ -12,6 +13,8 @@ log = logging.getLogger(__name__)
 AUDIO_FORMAT = 'mp3'
 AUDIO_NAME = f'audio.{AUDIO_FORMAT}'
 META_NAME = 'meta.json'
+SLUG_MAX = 40
+_NON_WORD = re.compile(r'[^\w]+')
 
 # Default Brave user-data dir on Linux; yt-dlp reads cookies from its Default profile.
 DEFAULT_BRAVE_DIR = Path.home() / '.config' / 'BraveSoftware' / 'Brave-Browser'
@@ -48,13 +51,30 @@ def _probe(url: str, cookies_from_browser: str) -> tuple[str, str]:
     return video_id, title or video_id
 
 
+def slugify(title: str, limit: int = SLUG_MAX) -> str:
+    """Short, filesystem-friendly form of a title: lowercase, runs of anything
+    that isn't a letter/digit (Unicode-aware) become '-', cut to `limit` chars."""
+    slug = _NON_WORD.sub('-', title.lower()).strip('-')
+    return slug[:limit].rstrip('-')
+
+
+def run_dir_for(out_root: Path, video_id: str, title: str) -> Path:
+    """out_root/<video_id>-<slug>. Reuses an existing out_root/<video_id> or
+    out_root/<video_id>-* so earlier runs (and cached artifacts) are found."""
+    for existing in (out_root / video_id, *sorted(out_root.glob(f'{video_id}-*'))):
+        if existing.is_dir():
+            return existing
+    slug = slugify(title)
+    return out_root / (f'{video_id}-{slug}' if slug else video_id)
+
+
 def download_audio(
     url: str,
     out_root: Path,
     cookies_from_browser: str = DEFAULT_COOKIES_FROM_BROWSER,
     force: bool = False,
 ) -> Path:
-    """Download `url`'s audio into out_root/<video-id>/ and return the audio path.
+    """Download `url`'s audio into out_root/<video-id>-<title-slug>/ and return the audio path.
 
     Uses yt-dlp with cookies from the browser, per the yt-dlp
     `--cookies-from-browser` spec (default: brave via the GNOME keyring). Skips
@@ -63,7 +83,7 @@ def download_audio(
     """
     log.info('Resolving %s', url)
     video_id, title = _probe(url, cookies_from_browser)
-    run_dir = out_root / video_id
+    run_dir = run_dir_for(out_root, video_id, title)
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / META_NAME).write_text(json.dumps({'id': video_id, 'title': title, 'url': url}, ensure_ascii=False))
     audio = run_dir / AUDIO_NAME

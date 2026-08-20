@@ -21,8 +21,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--out', type=Path, default=Path('out'), help='output root (default: ./out)')
     parser.add_argument(
         '--whisper-model',
-        default='small',
-        help='whisper model: tiny|base|small|medium|large (default: small)',
+        default='large-v3-turbo',
+        help='whisper model: tiny|base|small|medium|large (default: large-v3-turbo)',
     )
     parser.add_argument(
         '--whisper-cmd',

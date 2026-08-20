@@ -44,7 +44,7 @@ def _gpu_env() -> dict[str, str] | None:
 def transcribe(
     audio: Path,
     run_dir: Path,
-    model: str = 'small',
+    model: str = 'large-v3-turbo',
     whisper_cmd: str = DEFAULT_WHISPER_CMD,
     device: str = 'cuda',
     force: bool = False,
@@ -75,7 +75,16 @@ def transcribe(
         '--output_dir',
         str(run_dir),
     ]
-    run(cmd, env=None if device == 'cpu' else _gpu_env())
+    try:
+        run(cmd, env=None if device == 'cpu' else _gpu_env())
+    except RuntimeError as exc:
+        if device == 'cpu':
+            raise
+        # Typically CUDA out of memory (desktop apps holding VRAM) or CUDA init
+        # failure. Fall back to the CPU rather than failing the whole job.
+        log.warning('whisper failed on %s (%s); retrying on cpu', device, str(exc).strip().splitlines()[-1])
+        cmd[cmd.index('--device') + 1] = 'cpu'
+        run(cmd)
 
     # whisper-ctranslate2 can exit 0 even when CUDA init fails, leaving no output.
     raw_json = run_dir / f'{audio.stem}.json'
