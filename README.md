@@ -119,6 +119,35 @@ uv run vsum-web --port 9000 --out ./out
 
 It reads/writes the same `out/<video-id>/` directory as the CLI.
 
+## Docker
+
+`Dockerfile` + `docker-compose.yaml` run the web UI in a container behind
+[Traefik](https://traefik.io/) as `http://video.lan/`:
+
+```bash
+docker compose up -d --build
+```
+
+- Runs as **uid/gid 1000**, so everything it writes (`out/`, caches) keeps your
+  ownership. The repo is bind-mounted at `/app`, so code edits are live and
+  `out/` is shared with local `uv run vsum` runs.
+- **Whisper models** are the HuggingFace hub cache, mounted from
+  `~/.cache/huggingface` — the same models serve local and Docker runs, nothing
+  is downloaded twice.
+- **Cookies**: the Brave profile is mounted read-only and the host's session
+  D-Bus socket (`/run/user/1000/bus`) is mounted so yt-dlp can fetch Brave's
+  cookie key from the GNOME keyring — the keyring must be unlocked, exactly as
+  for local runs. Age-restricted videos work.
+- **claude**: `~/.claude` and `~/.claude.json` are mounted, so the container
+  uses your existing `claude` login.
+- **GPU**: uses the `nvidia` container runtime (`runtime: nvidia` +
+  `NVIDIA_VISIBLE_DEVICES`). Set `WHISPER_DEVICE=cpu` / `WHISPER_MODEL=...` in a
+  `.env` file to change defaults.
+- **Traefik**: the service carries `traefik.http.routers.video.rule=Host(\`video.lan\`)`
+  on the `web` entrypoint (port 8101 inside); no ports are published directly.
+  `video.lan` must resolve to the Docker host (e.g. an `/etc/hosts` entry or your
+  LAN DNS).
+
 ## Custom agent / harness
 
 By default the transcript is summarized by headless claude, restricted to a

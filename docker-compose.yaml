@@ -1,0 +1,40 @@
+services:
+  video-summarizer:
+    build: .
+    image: video-summarizer
+    user: '1000:1000'
+    restart: unless-stopped
+    command:
+      - vsum-web
+      - --whisper-model
+      - ${WHISPER_MODEL:-small}
+      - --whisper-device
+      - ${WHISPER_DEVICE:-cuda}
+    # GPU: the nvidia runtime + NVIDIA_VISIBLE_DEVICES is used instead of
+    # `deploy.resources.reservations.devices` / `--gpus` — on this host those go
+    # through a CDI spec and CUDA init fails (cuInit → 999); the runtime's live
+    # library discovery works.
+    runtime: nvidia
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      # Brave's cookies are encrypted with a key in the GNOME keyring; yt-dlp
+      # fetches it over the host's session D-Bus (must be unlocked).
+      DBUS_SESSION_BUS_ADDRESS: unix:path=/run/user/1000/bus
+    volumes:
+      - .:/app
+      - ~/.config/BraveSoftware/Brave-Browser:/home/app/.config/BraveSoftware/Brave-Browser:ro
+      - /run/user/1000/bus:/run/user/1000/bus:ro
+      # Whisper models (HF hub cache) — shared with local `uv run vsum` runs.
+      - ~/.cache/huggingface:/home/app/.cache/huggingface
+      # Tool caches: `uvx yt-dlp@latest` env and the EJS challenge-solver scripts.
+      - ~/.cache/uv:/home/app/.cache/uv
+      - ~/.cache/yt-dlp:/home/app/.cache/yt-dlp
+      # claude CLI auth/config.
+      - ~/.claude:/home/app/.claude
+      - ~/.claude.json:/home/app/.claude.json
+    labels:
+      traefik.enable: 'true'
+      traefik.http.routers.video.rule: Host(`video.lan`)
+      traefik.http.routers.video.entrypoints: web
+      traefik.http.services.video.loadbalancer.server.port: '8101'

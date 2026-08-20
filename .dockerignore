@@ -1,0 +1,9 @@
+.git/
+.venv/
+out/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pyrefly_cache/
+.pytest_cache/
+.claude/
