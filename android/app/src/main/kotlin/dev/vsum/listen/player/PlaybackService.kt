@@ -14,7 +14,13 @@ import com.google.common.util.concurrent.SettableFuture
 import dev.vsum.listen.ListenApp
 import dev.vsum.listen.data.AppDatabase
 import dev.vsum.listen.data.Item
+import dev.vsum.listen.logic.SkipDecision
+import dev.vsum.listen.logic.SkipTracker
 import dev.vsum.listen.logic.isFinished
+import dev.vsum.listen.logic.skipMessage
+import dev.vsum.listen.model.Segment
+import dev.vsum.listen.model.segmentsFrom
+import android.widget.Toast
 import dev.vsum.listen.logic.playlistFor
 import dev.vsum.listen.logic.resumeCandidate
 import dev.vsum.listen.model.Events
@@ -47,7 +53,12 @@ class PlaybackService : MediaSessionService() {
     private lateinit var db: AppDatabase
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var ticker: Job? = null
+    private var skipTicker: Job? = null
     private var currentId: String? = null
+    /** ad segments of the current item (loaded on transition, re-read when the row changes) + per-playback skip state. */
+    private var segments: List<Segment> = emptyList()
+    private var segmentsOf: String? = null
+    private val skips = SkipTracker()
 
     override fun onCreate() {
         super.onCreate()
@@ -75,13 +86,15 @@ class PlaybackService : MediaSessionService() {
         }).build()
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (isPlaying) startTicker() else { ticker?.cancel(); savePosition() }
+                if (isPlaying) { startTicker(); startSkipTicker() } else { ticker?.cancel(); skipTicker?.cancel(); savePosition() }
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 val previous = currentId
                 currentId = mediaItem?.mediaId
                 if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && previous != null) finish(previous)
+                skips.reset()
+                segmentsOf = null
                 val id = currentId ?: return
                 val settings = (application as ListenApp).settings
                 settings.lastPlayedId = id
@@ -107,6 +120,37 @@ class PlaybackService : MediaSessionService() {
             while (isActive) {
                 delay(5_000)
                 savePosition()
+            }
+        }
+    }
+
+    /**
+     * Auto-skip (feature "mark ads"): every 500 ms while playing, ask [SkipTracker] whether the position sits inside an
+     * enabled segment; if so jump to its end, toast, log `vsum.Skip`, and persist the position (dirty → `progress` event on sync).
+     */
+    private fun startSkipTicker() {
+        skipTicker?.cancel()
+        skipTicker = scope.launch {
+            var tick = 0
+            while (isActive) {
+                delay(500)
+                val id = player.currentMediaItem?.mediaId ?: continue
+                // re-read every 5 s too: a sync or the fake_segments hook may rewrite the row while it plays
+                if (segmentsOf != id || tick++ % 10 == 0) {
+                    val fresh = segmentsOf != id
+                    segments = db.items().get(id)?.let { segmentsFrom(it.segments) }.orEmpty()
+                    segmentsOf = id
+                    if (fresh && segments.isNotEmpty()) Log.i(SKIP_TAG, "$id: ${segments.size} segments " + segments.joinToString { "${it.category} ${it.startS}-${it.endS}" })
+                }
+                if (segments.isEmpty()) continue
+                val enabled = (application as ListenApp).settings.enabledSkipCategories
+                val d = skips.tick(player.currentPosition / 1000.0, segments, enabled)
+                if (d is SkipDecision.Skip) {
+                    player.seekTo((d.toS * 1000).toLong())
+                    Log.i(SKIP_TAG, "skipped ${d.segment.category} ${d.segment.startS}-${d.segment.endS}")
+                    Toast.makeText(this@PlaybackService, skipMessage(d.segment), Toast.LENGTH_SHORT).show()
+                    savePosition()
+                }
             }
         }
     }
@@ -141,6 +185,7 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         ticker?.cancel()
+        skipTicker?.cancel()
         // synchronous: the coroutine scope is cancelled right after, a launched write would be lost
         player.currentMediaItem?.mediaId?.let { id ->
             val posS = player.currentPosition / 1000.0
@@ -155,5 +200,6 @@ class PlaybackService : MediaSessionService() {
 
     companion object {
         const val TAG = "vsum.Playback"
+        const val SKIP_TAG = "vsum.Skip"
     }
 }

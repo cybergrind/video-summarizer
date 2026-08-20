@@ -8,7 +8,8 @@ A small CLI that downloads a video, transcribes it, and produces a structured
 HTML summary — plus, on top of it, a personal listening curator: a recommender
 (`vsum-recommend`), a markdown knowledge base derived from feedback events
 (`vsum-kb`), research agents (`vsum-research`), an evaluation harness
-(`vsum-eval`), a web UI / phone API (`vsum-web`) and an Android queue player.
+(`vsum-eval`), ad-segment marking (`vsum-segments`), server-side jobs
+(`/api/jobs`), a web UI / phone API (`vsum-web`) and an Android queue player.
 Design: `guides/discovery-design.html`; the core pipeline is deliberately
 simple — three stages glued together, no framework:
 
@@ -55,14 +56,17 @@ The generated HTML has three collapsible (`<details>`) sections:
 ```
 video_summarizer/
   cli.py             # vsum: argument parsing + orchestration
-  pipeline.py        # process(url): download -> transcribe -> summarize -> claims (cached per artifact)
+  pipeline.py        # process(url): download -> segments (SponsorBlock) -> transcribe -> segments (LLM) -> summarize -> claims
   download.py        # yt-dlp wrapper; meta.json {id,title,url,upload_date,channel}
   transcribe.py      # whisper wrapper -> timestamped segments (CUDA, CPU fallback)
   summarize.py       # build prompt, call `claude -p`, write HTML
   prompt.md          # the summarization prompt template
   claims.py          # claims.json (key claims + references) per run; vsum-claims backfill|show
   claims_prompt.md   # the claims-extraction prompt
-  webapp.py          # vsum-web: FastAPI API, /api/manifest, /api/feedback/events|audio (whisper worker)
+  segments.py        # segments.json (sponsor/selfpromo/... ranges): SponsorBlock hash-prefix API + LLM fallback; vsum-segments backfill|show
+  segments_prompt.md # the ad-segment prompt over the timestamped transcript
+  jobs.py            # single-flight background jobs curate|research: out/jobs/<kind>.{lock,json,log}, queued follow-up, schedules
+  webapp.py          # vsum-web: FastAPI API, /api/manifest, /api/feedback/events|audio (whisper worker), /api/jobs, --curate-at/--curate-every
   nav.py             # /api/nav tree (Mine / Runs) and safe /api/ls listing
   ui/index.html      # the single-file web UI (vanilla JS, hash-routed)
   feedback.py        # events.jsonl append (flock, dedupe, ISO ts), effective_state fold, audio receipts
@@ -76,8 +80,8 @@ video_summarizer/
   _run.py            # shared subprocess helper
 android/             # Kotlin/Compose listen-queue app (see android/README.md)
 guides/              # never committed: discovery-design.html, listen-queue-plan.html, playbook, reviews, handoff.md
-tests/               # pytest (test_claims, test_download, test_evaluate, test_feedback, test_kb, test_recommend,
-                     #   test_research, test_sources, test_summarize, test_webapp);
+tests/               # pytest (test_claims, test_download, test_evaluate, test_feedback, test_jobs, test_kb, test_recommend,
+                     #   test_research, test_segments, test_sources, test_summarize, test_webapp);
                      #   tests/ui/*.test.mjs run with `node --test tests/ui/*.test.mjs`
 ```
 

@@ -28,6 +28,7 @@ vsum-web = 'video_summarizer.webapp:main'
 vsum-recommend = 'video_summarizer.recommend:main'
 vsum-kb = 'video_summarizer.kb:main'
 vsum-claims = 'video_summarizer.claims:main'
+vsum-segments = 'video_summarizer.segments:main'
 vsum-research = 'video_summarizer.research:main'
 vsum-eval = 'video_summarizer.evaluate:main'
 

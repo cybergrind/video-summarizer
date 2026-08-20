@@ -29,6 +29,8 @@ interface ItemDao {
     @Query("UPDATE items SET finished = 1 WHERE id = :id") suspend fun markFinished(id: String)
     @Query("UPDATE items SET rating = :rating WHERE id = :id") suspend fun setRating(id: String, rating: Int)
     @Query("UPDATE items SET skipped = :skipped WHERE id = :id") suspend fun setSkipped(id: String, skipped: Boolean)
+    /** debug hook (`--es fake_segments`): inject segments locally until the next sync replaces them. */
+    @Query("UPDATE items SET segments = :segmentsJson WHERE id = :id") suspend fun setSegments(id: String, segmentsJson: String)
 }
 
 @Dao
@@ -142,7 +144,14 @@ val MIGRATION_7_8 = object : Migration(7, 8) {
     }
 }
 
-@Database(entities = [Item::class, Event::class, AudioUpload::class, RemoteEvent::class], version = 8, exportSchema = false)
+/** v9: ad segments per item (JSON array of Segment), default none. */
+val MIGRATION_8_9 = object : Migration(8, 9) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE items ADD COLUMN segments TEXT NOT NULL DEFAULT '[]'")
+    }
+}
+
+@Database(entities = [Item::class, Event::class, AudioUpload::class, RemoteEvent::class], version = 9, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun items(): ItemDao
     abstract fun events(): EventDao
@@ -152,7 +161,7 @@ abstract class AppDatabase : RoomDatabase() {
     companion object {
         fun open(context: Context): AppDatabase =
             Room.databaseBuilder(context, AppDatabase::class.java, "listen.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8).build()
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9).build()
     }
 }
 

@@ -39,10 +39,11 @@ uv sync
 | command | what it does | details |
 |---|---|---|
 | `vsum <url>` | download → transcribe → summarize one video (+ `claims.json`) | **Usage** |
-| `vsum-web` | FastAPI web UI + the phone API (`/api/manifest`, `/api/feedback/*`) | **Web UI**, **Feedback** |
+| `vsum-web` | FastAPI web UI + the phone API (`/api/manifest`, `/api/feedback/*`, `/api/jobs`), scheduled curate runs | **Web UI**, **Jobs** |
 | `vsum-recommend` | the curator: candidates → stage-1 filter → LLM ranking → picker → audio-first summaries → assessment → digest | **Curator and listen queue** |
 | `vsum-kb rebuild\|show\|context` | derive the markdown vault `out/kb/` from events + artifacts | **Knowledge base** |
 | `vsum-claims backfill\|show` | key claims / references for runs summarized before claims existed | **Claims** |
+| `vsum-segments backfill\|show` | ad / self-promo ranges per run (SponsorBlock, LLM fallback) → `segments.json`, auto-skipped by the app | **Segments** |
 | `vsum-research questions\|run` | form questions from the vault, run claude / pi (Kimi K3) / codex, write research notes | **Research and feed sources** |
 | `vsum-eval` | replay runs against your feedback: Spearman, top-5, per-source precision, proposed rules | **Evaluation** |
 
@@ -131,6 +132,36 @@ uv run vsum-claims backfill [--out out] [--limit N] [--force]   # newest first, 
 uv run vsum-claims show out/<run-dir>
 ```
 
+### Segments (ads inside the video)
+
+Every video also gets `segments.json` next to `audio.mp3` marking the parts a
+listener may skip. Right after the download the pipeline asks
+[SponsorBlock](https://sponsor.ajay.app) (plain `urllib`, 5 s timeout, no proxy,
+privacy-preserving hash-prefix endpoint; 404 = no data). Only when SponsorBlock
+knows no `sponsor`/`selfpromo` for the video, one small `claude -p` call reads
+the timestamped transcript (≤60 KB, head and tail) after transcription and
+marks sponsor reads / self-promo / "like and subscribe" blocks:
+
+```json
+{"segments": [{"start_s": 12.0, "end_s": 58.5, "category": "sponsor", "source": "sponsorblock",
+               "confidence": 0.9, "label": null}],
+ "source_notes": "sponsorblock: 1 segment(s); llm: skipped (sponsorblock has ads)",
+ "sponsorblock": "done", "llm": "skipped"}
+```
+
+Categories: `sponsor | selfpromo | interaction | intro | outro | preview | filler`
+(the LLM only emits the first three). Segments are sorted, non-overlapping
+(overlaps merged), at least 3 s long and clamped to the video duration. The
+`sponsorblock` / `llm` fields record `not-run | done | skipped | error` so a
+failed lookup is retried on the next call and the LLM is never called twice.
+Failures are logged and never fail the run. The web manifest exposes the list as
+`segments` per item. Prompt: `video_summarizer/segments_prompt.md`.
+
+```bash
+uv run vsum-segments backfill [--out out] [--limit N] [--force] [--no-llm]   # newest audio first, skips dirs with segments.json
+uv run vsum-segments show out/<run-dir>
+```
+
 ## Web UI
 
 A FastAPI app with a two-pane browser over everything under `out/`:
@@ -159,8 +190,51 @@ API: `GET /api/nav` (the tree), `GET /api/ls?path=` (safe file listing),
 (delete/retry act only on real video directories — `feedback/`, `kb/`, `agents/`,
 `eval/` and anything without `meta.json`/`summary.html` answer 404),
 `GET /api/manifest` + `GET/POST /api/feedback/events` + `POST /api/feedback/audio`
-(phone sync, see **Feedback** below).
+(phone sync, see **Feedback** below), `GET /api/jobs` + `POST /api/jobs/{curate|research}`
+(background jobs, see **Jobs** below).
 Files are served read-only under `/out/`.
+
+### Jobs: curate / research from the server
+
+The server runs the curator and the research agents itself, so the queue stays
+fresh without a terminal:
+
+```bash
+/usr/bin/curl -X POST http://video.lan/api/jobs/curate                      # a curate run (vsum-recommend)
+/usr/bin/curl -X POST http://video.lan/api/jobs/curate -H 'content-type: application/json' -d '{"hours": 2}'
+/usr/bin/curl -X POST http://video.lan/api/jobs/research                    # research open asks (vsum-research run)
+/usr/bin/curl http://video.lan/api/jobs                                     # status of both
+```
+
+- `POST /api/jobs/{kind}` answers `202` with the job status: `{"kind", "state":
+  waiting|running|done|failed, "started", "finished", "error", "opts",
+  "queued", "progress", "counts"}`. One job per kind runs at a time; a second
+  `POST` while it runs queues exactly one follow-up (latest body wins).
+  Optional body: `{"hours": N}` for curate, `{"questions": N}` for research.
+- `GET /api/jobs` returns `{"curate": {...}, "research": {...}}`; `progress` is
+  the last log line, `counts` is `{"run", "picks", "summarized"}` for curate and
+  `{"open_asks", "notes"}` (notes written today) for research.
+- On disk: `out/jobs/<kind>.json` (status), `out/jobs/<kind>.log` (the CLI's
+  output) and `out/jobs/<kind>.lock` — the same lock `vsum-recommend` /
+  `vsum-research` take, so a manual run and the server never overlap (the CLI
+  exits 2 with "another run is in progress" instead).
+- **Asks are processed as they arrive**: every accepted `ask` event (typed, or
+  an audio ask once transcribed) schedules a research job ~30 s later, followed
+  automatically by a curate run, so the picks for the ask (tagged
+  `reason: ask:<slug>` in the manifest) reach the phone on the next sync as soon
+  as their audio is downloaded.
+- **Freshness on a schedule**: `vsum-web --curate-at 06:30` runs curate daily at
+  06:30 (server local time), `--curate-every 6` every 6 hours (both off by
+  default, combinable). Or use cron against the endpoint:
+
+  ```cron
+  30 6 * * *  /usr/bin/curl -fsS -X POST http://video.lan/api/jobs/curate >/dev/null
+  ```
+
+- Audio notes/asks have a hallucination guard: clips with under 1 s of speech,
+  segments whisper flags as no-speech, or known whisper filler ("Thank you.",
+  "you", "Субтитры …") are stored as `text: ""` with `error: "no speech"` and
+  never trigger research.
 
 ## Curator and listen queue
 

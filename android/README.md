@@ -3,7 +3,8 @@
 Offline-first queue player for the agent runs served by `vsum-web`. Syncs over the LAN on demand,
 plays in the background (Media3 `MediaSessionService`, lock-screen controls), remembers positions,
 and queues `progress` / `finished` / `skip` / `rating` / `note` / `tag` / `ask` / `dispute` events plus recorded
-voice notes (`.m4a`) that reach `out/feedback/events.jsonl` / `out/feedback/audio/` on the next sync.
+voice notes (`.m4a`) that reach `out/feedback/events.jsonl` / `out/feedback/audio/` on the next sync. Auto-skips ad
+segments (SponsorBlock / LLM marks from the manifest) while playing.
 
 ## Versions (pinned)
 
@@ -26,9 +27,10 @@ voice notes (`.m4a`) that reach `out/feedback/events.jsonl` / `out/feedback/audi
 cd android
 echo "sdk.dir=$HOME/Android/Sdk" > local.properties        # not committed
 export JAVA_HOME=/opt/android-studio/jbr
-./gradlew :app:testDebugUnitTest     # 123 JVM tests (manifest parsing, events, queue/playlist/resume, sort modes, skip events, age label, retirement fold + prune,
+./gradlew :app:testDebugUnitTest     # 139 JVM tests (manifest parsing, events, queue/playlist/resume, play decision, sort modes, skip events, age label, retirement fold + prune,
                                      #  sync with MockWebServer, feedback events/tags/dispute, voice-note upload state machine + multipart, ask status /
-                                     #  read-back / reopen, explainability parse/merge/evidence, rating debounce, pause/resume around recording, audio asks)
+                                     #  read-back / reopen, explainability parse/merge/evidence, rating debounce, pause/resume around recording, audio asks,
+                                     #  ad segments: parse/persist/merge + SkipPolicy + caption)
 ./gradlew :app:assembleDebug         # app/build/outputs/apk/debug/app-debug.apk
 ./gradlew :app:installDebug          # onto the attached phone
 ```
@@ -40,18 +42,21 @@ Settings screen (gear icon): server base URL (default `http://video.lan`) and de
 
 ```bash
 adb shell am start -n dev.vsum.listen/.MainActivity --es base_url http://video.lan --es device pixel --ez sync true
-adb shell am start -n dev.vsum.listen/.MainActivity --es play 5j9cDZtLJrE   # start playback of an item (debug)
+adb shell am start -n dev.vsum.listen/.MainActivity --es play 5j9cDZtLJrE   # start playback of an item (debug; a second call for the playing item logs "already playing, navigate only")
 adb shell am start -n dev.vsum.listen/.MainActivity --ez pause true         # pause (debug)
-adb logcat -s vsum.Sync vsum.Playback
+adb shell am start -n dev.vsum.listen/.MainActivity --es fake_segments zeJA_W2VsB0:10-40   # inject a local sponsor segment (debug; until the next sync)
+adb shell am start -n dev.vsum.listen/.MainActivity --es seek 8                          # seek the controller (seconds, debug)
+adb logcat -s vsum.Sync vsum.Playback vsum.Skip
 ```
 
 Verified on a Pixel 9 Pro (2026-08-20): sync of 5 items, `downloaded` events in `out/feedback/events.jsonl`,
 background playback with the screen locked, position restored after `am force-stop`.
 Screenshots live in `docs/` (kept out of git — they show a real personal queue).
-Room schema is at version 8 (v4 adds `skipped`, `summarized`, `verdict`, `rankerPriority`, `reason`, `assessReason`; v5 adds
+Room schema is at version 9 (v4 adds `skipped`, `summarized`, `verdict`, `rankerPriority`, `reason`, `assessReason`; v5 adds
 `items.tags` / `items.disputed`, rebuilds `events` with a nullable `video` and `positionS` / `tag` / `verdict` / `ask` columns, and
 adds the `audio_uploads` and `remote_events` tables; v6 adds `items.reasonTags` / `assessTags` / `overlaps` / `links`, each a JSON
-array of strings, default `[]`; v7 rebuilds `audio_uploads` with a nullable `video` and a `kind` column, default `'note'`; v8 adds `remote_events.device`). All migrations are hand-written SQL in `data/Db.kt`.
+array of strings, default `[]`; v7 rebuilds `audio_uploads` with a nullable `video` and a `kind` column, default `'note'`; v8 adds `remote_events.device`;
+v9 adds `items.segments`, a JSON array of segment objects, default `[]`). All migrations are hand-written SQL in `data/Db.kt`.
 
 Permissions: `INTERNET`, foreground-service / notification ones for playback, and `RECORD_AUDIO`. The mic permission is
 requested from `MainActivity` (a `registerForActivityResult` launcher; a launcher created inside the bottom sheet's
@@ -71,6 +76,9 @@ audio ask (`kind=ask`, no video).
   (`Settings.queueSort`) and drives the list, the playlist and the Continue card alike (`logic/Sort.kt`). The list keeps
   its scroll position across player/settings visits and sync refreshes (`LazyListState` lives in the view model).
   System back / back gesture goes one screen up (summary → player → queue); only the queue screen leaves the app.
+  **Pull down to refresh** on the queue and Asks lists runs the same action as the Sync button (events up, manifest / ask
+  read-back down; `logic/PullRefresh.kt`, Material3 `PullToRefreshBox`): the indicator spins while a sync is in flight, a
+  pull during a running sync is ignored, the Sync button stays.
 - **Sync** (exactly the SYNC table of `guides/listen-queue-plan.html`): queue one `progress` event per
   changed item → POST outbox (`/api/feedback/events`, synced on accepted ids) → GET `/api/manifest` →
   download missing `audio.mp3` (HTTP Range resume via `.part` files), `transcript.json`, `summary.html`
@@ -79,9 +87,22 @@ audio ask (`kind=ask`, no video).
   accepted finished/skip retires — a later `dispute` (local, still unsent, or read back from another device)
   un-retires the item so it is never pruned, a later skip retires it again.
   Any step failure: toast, state kept. 1 GB audio cap. Everything renders from Room; offline is fine.
+- **Play decision** (`logic/PlayDecision.kt: playDecision`): every "play this item" entry point (queue row, Continue card,
+  `--es play`, the player's Play button) goes through `ListenViewModel.play`, which asks the pure function what to do
+  with the controller's current id / `playWhenReady` / position: the item that is **already playing → NavigateOnly**
+  (the player is not touched, only the player screen opens — it used to rebuild the playlist and seek to the up-to-5-s-old
+  saved position, so the audio jumped back); the current item **paused → Resume** in place (`play()` without a seek,
+  unless the player sits at 0 and a position is saved); **another item → StartAt** the saved position with a fresh playlist.
+  Logcat: `vsum.Sync: play <id>: already playing, navigate only` / `play <id>: resumed in place` / `play <id> from Ns`.
+- **Now-playing bar** on the queue, under the header: "Now playing / Paused · title" with a **Play/Pause** button, shown
+  whenever the controller has a media item. Tapping the title opens the player (NavigateOnly). The button is
+  `ListenViewModel.togglePlayPause`, the same `MediaController` call the player screen uses, and the playing state
+  comes from `NowPlaying.playing` (a `Player.Listener.onIsPlayingChanged` mirror), so the bar, the player and the
+  notification never disagree. Logcat: `vsum.Sync: toggle: pause` → `playWhenReady=false reason=1`.
 - **Resume**: a **Continue** card at the top of the queue (▶ title · from mm:ss) for the last played unfinished
   item (id kept in SharedPreferences by the service), or **Play all** when nothing is in progress. Tapping it
-  rebuilds the playlist (`logic/Queue.kt: playlistFor`) and seeks to the saved position. The position is saved
+  rebuilds the playlist (`logic/Queue.kt: playlistFor`) and seeks to the saved position — unless that item is already
+  loaded in the player (see Play decision above). The position is saved
   every 5 s, on pause / headphone unplug, and synchronously in `onDestroy` (task swipe, service stop); every save
   marks the row dirty so the next sync queues one `progress` event. After process death the notification or a
   headset button rebuilds the same playlist through `MediaSession.Callback.onPlaybackResumption`
@@ -103,6 +124,23 @@ audio ask (`kind=ask`, no video).
   `assess_tags`, `overlaps`, `links` (absent or `null` = empty). For unsummarized items `transcript_url` /
   `summary_url` may 404: audio is mandatory, text files are fetched opportunistically and retried on every sync.
 
+- **Ad auto-skip** (user ask: "automatically mark ads inside videos"): every manifest item may carry
+  `segments: [{start_s, end_s, category, source, confidence, label}]` (`category` ∈ sponsor · selfpromo · interaction ·
+  intro · outro · preview · filler, `source` ∈ sponsorblock · llm; sorted, non-overlapping; absent / `null` = none, so old
+  servers keep working). They are persisted as JSON (`Item.segments`, Room v9, `model/Segment.kt: segmentsJson / segmentsFrom`)
+  and replaced on every sync (server wins). `PlaybackService` runs a 500 ms ticker while playing and asks the pure
+  `logic/SkipPolicy.kt: skipDecision(position, segments, enabledCategories, alreadySkipped)` → `Skip(toS, segment)` | `None`
+  (inside = `start <= pos < end`); on a skip it `seekTo(end)`s, toasts "Skipped sponsor (30 s)", logs `vsum.Skip: skipped sponsor
+  10.0-40.0` and saves the position (dirty → the usual `progress` event on the next sync). `SkipTracker` wraps the rule with the
+  per-playback state: a segment is **never skipped twice in one playback** (seeking back into it is deliberate) and any seek
+  within **2 s after a skip** is honoured (no re-skip of another segment either); the set resets on every media-item
+  transition. Defaults: on, categories sponsor + selfpromo + interaction (`Settings.skipAds` / `skipCategories`, the service
+  reads the prefs on every tick). UI: coloured spans under the player's seek bar (one colour per category, faded when the
+  category is off), an "N ads" caption in the queue row (enabled categories only), and in Settings a **Skip ads** switch plus
+  one chip per category. Debug: `--es fake_segments <id>:<start>-<end>[,<start>-<end>]` writes sponsor segments into the
+  local row (the next sync overwrites them), `--es seek <s>` seeks the controller.
+  Verified on the Pixel 9 Pro (2026-08-21): `fake_segments zeJA_W2VsB0:10-40` → `play` → `seek 8` → `vsum.Skip: skipped sponsor
+  10.0-40.0` once; a following `seek 20` back into the segment was left alone.
 - **Feedback sheet** (W2-android of `guides/discovery-design.html` §7): long-press a queue row or tap its ⋯ button,
   or press **Feedback · notes · 🎤** in the player. It holds the rating slider, the five tag chips (`clickbait`,
   `too-basic`, `already-knew`, `great-author`, `more-like-this`; switching one on queues a `tag` event, switching it

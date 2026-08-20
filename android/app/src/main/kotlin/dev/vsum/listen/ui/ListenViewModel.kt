@@ -20,6 +20,8 @@ import dev.vsum.listen.logic.applyDispute
 import dev.vsum.listen.logic.applySkip
 import dev.vsum.listen.logic.applyTag
 import dev.vsum.listen.logic.MicAction
+import dev.vsum.listen.logic.PlayDecision
+import dev.vsum.listen.logic.playDecision
 import dev.vsum.listen.logic.MicState
 import dev.vsum.listen.logic.QueueSort
 import dev.vsum.listen.logic.micState
@@ -32,6 +34,8 @@ import dev.vsum.listen.logic.playlistFor
 import dev.vsum.listen.logic.queueOrder
 import dev.vsum.listen.logic.resumeCandidate
 import dev.vsum.listen.logic.upcoming
+import dev.vsum.listen.model.Segment
+import dev.vsum.listen.model.segmentsJson
 import dev.vsum.listen.model.AudioUpload
 import dev.vsum.listen.model.UploadKind
 import dev.vsum.listen.model.Event
@@ -39,6 +43,7 @@ import dev.vsum.listen.model.Events
 import dev.vsum.listen.player.NowPlaying
 import dev.vsum.listen.player.PlaybackService
 import dev.vsum.listen.player.toMediaItem
+import dev.vsum.listen.logic.PullRefresh
 import dev.vsum.listen.sync.ServerApi
 import dev.vsum.listen.sync.SyncResult
 import dev.vsum.listen.sync.Syncer
@@ -85,6 +90,36 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
     var askDialog by mutableStateOf(false)
 
     var screen by mutableStateOf<Screen>(Screen.Queue)
+    /** Ad auto-skip settings (persisted in [Settings]); the service reads the prefs directly on every tick. */
+    var skipAds by mutableStateOf(settings.skipAds)
+        private set
+    var skipCategories by mutableStateOf(settings.skipCategories)
+        private set
+    /** What the queue caption / seek-bar markers count: the enabled categories (empty when the toggle is off). */
+    val enabledSkipCategories: Set<String> get() = if (skipAds) skipCategories else emptySet()
+
+    fun toggleSkipAds(on: Boolean) { settings.skipAds = on; skipAds = on; Log.i(TAG, "skip ads: $on") }
+
+    fun setSkipCategory(category: String, on: Boolean) {
+        val next = if (on) skipCategories + category else skipCategories - category
+        settings.skipCategories = next; skipCategories = next
+        Log.i(TAG, "skip categories: ${next.sorted()}")
+    }
+
+    /** Debug hook: `--es fake_segments <id>:<start>-<end>[,<start>-<end>]` injects sponsor segments locally until the next sync. */
+    fun fakeSegments(spec: String) {
+        val (id, spans) = spec.split(":", limit = 2).let { it[0] to it.getOrElse(1) { "" } }
+        val segs = spans.split(",").filter { it.contains("-") }.map { span ->
+            val (a, b) = span.split("-", limit = 2)
+            Segment(a.toDouble(), b.toDouble(), "sponsor", "llm", 1.0, "fake")
+        }
+        viewModelScope.launch {
+            db.items().setSegments(id, segmentsJson(segs))
+            Log.i(TAG, "fake segments for $id: ${segs.joinToString { "${it.startS}-${it.endS}" }}")
+        }
+    }
+
+    fun seekTo(seconds: Double) { controller?.seekTo((seconds * 1000).toLong()); Log.i(TAG, "seek to ${seconds}s") }
     var syncing by mutableStateOf(false)
     var syncStep by mutableStateOf("")
     var lastSync by mutableStateOf(settings.lastSync)
@@ -183,10 +218,14 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
                 c.addListener(nowPlaying)
                 c.addListener(recordingListener)
                 nowPlaying.set(c.currentMediaItem?.mediaId)
+                nowPlaying.setPlaying(c.isPlaying)
             }
             pendingPlayId?.let { id -> items.value.firstOrNull { it.id == id }?.let { pendingPlayId = null; play(it) } }
         }, MoreExecutors.directExecutor())
     }
+
+    /** Pull-down on the queue / Asks list: the Sync button by another gesture ([PullRefresh]). */
+    val pullRefresh = PullRefresh({ syncing }) { sync() }
 
     fun sync() {
         if (syncing) return
@@ -218,16 +257,38 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
         play(start)
     }
 
-    /** Build the playlist (queue order, not skipped, unfinished) from [start] and play it from its saved position. */
+    /**
+     * Queue row / Continue card / `--es play` / Play button: what happens depends on [playDecision] — an item that is
+     * already playing is only navigated to (never restarted, bug report: "it rewinds a few seconds"), the paused current
+     * item resumes in place, anything else rebuilds the playlist (queue order, not skipped, unfinished) and seeks to
+     * the saved position.
+     */
     fun play(start: Item) {
         val c = controller ?: return
-        val playlist = playlistFor(items.value, start.id, sort.value) ?: run { toast = "Not playable (not downloaded or skipped)"; return }
-        c.setMediaItems(playlist.items.map { it.toMediaItem() }, playlist.startIndex, (playlist.startPositionS * 1000).toLong())
-        c.prepare()
-        c.play()
+        val saved = if (start.finished) 0.0 else start.positionS
+        when (val d = playDecision(c.currentMediaItem?.mediaId, c.playWhenReady, c.currentPosition / 1000.0, start.id, saved)) {
+            PlayDecision.NavigateOnly -> Log.i(TAG, "play ${start.id}: already playing, navigate only")
+            is PlayDecision.Resume -> {
+                d.seekToS?.let { c.seekTo((it * 1000).toLong()) }
+                c.play()
+                Log.i(TAG, "play ${start.id}: resumed" + (d.seekToS?.let { " from ${it}s" } ?: " in place"))
+            }
+            is PlayDecision.StartAt -> {
+                val playlist = playlistFor(items.value, start.id, sort.value) ?: run { toast = "Not playable (not downloaded or skipped)"; return }
+                c.setMediaItems(playlist.items.map { it.toMediaItem() }, playlist.startIndex, (playlist.startPositionS * 1000).toLong())
+                c.prepare()
+                c.play()
+                Log.i(TAG, "play ${start.id} from ${playlist.startPositionS}s (${playlist.items.size} in playlist)")
+            }
+        }
         nowPlaying.set(start.id)
-        Log.i(TAG, "play ${start.id} from ${playlist.startPositionS}s (${playlist.items.size} in playlist)")
         screen = Screen.Player(start.id)
+    }
+
+    /** Play/pause toggle shared by the queue's now-playing bar and the player screen (same controller as the notification). */
+    fun togglePlayPause() {
+        val c = controller ?: return
+        if (c.playWhenReady) { c.pause(); Log.i(TAG, "toggle: pause") } else { c.play(); Log.i(TAG, "toggle: play") }
     }
 
     /**

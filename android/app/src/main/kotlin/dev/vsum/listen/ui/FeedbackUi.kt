@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -25,6 +26,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -255,8 +257,10 @@ fun AsksScreen(vm: ListenViewModel) {
             actions = { TextButton(onClick = { vm.askDialog = true }) { Text("Ask") } },
         )
     }) { pad ->
-        if (rows.isEmpty()) { Text("No asks yet. Use Ask in the top bar.", Modifier.padding(pad).padding(16.dp)); return@Scaffold }
-        LazyColumn(Modifier.padding(pad)) {
+        // pull down = Sync (events up, asks / ask_done read back); an empty list is still pullable
+        PullToRefreshBox(isRefreshing = vm.pullRefresh.refreshing, onRefresh = { vm.pullRefresh.onPull() }, modifier = Modifier.padding(pad).fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize()) {
+            if (rows.isEmpty()) item { Text("No asks yet. Use Ask in the top bar. Pull down to sync.", Modifier.padding(16.dp)) }
             items(rows, key = { it.event.id }) { row ->
                 Column(Modifier.fillMaxWidth().padding(16.dp, 10.dp)) {
                     // audio asks show their clip state until the transcript comes back as an `ask` event with the upload's id
@@ -286,6 +290,7 @@ fun AsksScreen(vm: ListenViewModel) {
                 }
                 HorizontalDivider()
             }
+        }
         }
     }
 }

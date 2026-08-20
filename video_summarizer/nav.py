@@ -91,6 +91,15 @@ def _duration(run_dir: Path) -> float | None:
         return None
 
 
+def _started(run: Path) -> float:
+    """When a run was launched: directory birth time if the FS has it, else its oldest entry."""
+    st = run.stat()
+    birth = getattr(st, 'st_birthtime', None)
+    if birth:
+        return birth
+    return min((p.stat().st_mtime for p in run.iterdir()), default=st.st_mtime)
+
+
 def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts).isoformat(timespec='seconds')
 
@@ -166,9 +175,12 @@ def build_nav(out_root: Path, processing: set[str], title_of) -> dict:
                     'name': run.name,
                     'path': run.relative_to(out_root).as_posix(),
                     'date': _iso(run.stat().st_mtime),
+                    'started': _iso(_started(run)),
                     'digest': (run / DIGEST_HTML).relative_to(out_root).as_posix() if digest.is_file() else None,
                     'files': files,
                     'items': items,
                 }
             )
+    # newest day first, and within a day newest launch first (dir names carry only the date)
+    runs.sort(key=lambda r: (r['name'][:10], r['started']), reverse=True)
     return {'mine': mine, 'runs': runs}

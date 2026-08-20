@@ -851,3 +851,251 @@ def test_manifest_survives_truncated_events_line(out_root: Path):
     assert [i['id'] for i in items] == ['abc']
     assert items[0]['position_s'] == 7
     assert [e['id'] for e in client.get('/api/feedback/events').json()] == ['e1']
+
+
+# --- jobs + ask-triggered processing -----------------------------------------------------------
+
+
+def _wait_for(pred, timeout: float = 3.0) -> None:
+    import time
+
+    deadline = time.monotonic() + timeout
+    while not pred():
+        if time.monotonic() > deadline:
+            raise AssertionError('timed out')
+        time.sleep(0.01)
+
+
+def _jobs_client(out_root: Path, calls: list, transcriber=None, ask_delay: float = 0.01):
+    from video_summarizer.jobs import Jobs
+
+    out_root.mkdir(parents=True, exist_ok=True)
+    jobs = Jobs(out_root, runner=lambda kind, opts, log: calls.append((kind, opts)))
+    app = create_app(out_root, transcriber=transcriber, on_events=lambda: None, jobs=jobs, ask_delay=ask_delay)
+    return TestClient(app), jobs
+
+
+def test_jobs_endpoints_start_report_and_queue(out_root: Path):
+    calls: list = []
+    client, jobs = _jobs_client(out_root, calls)
+    idle = client.get('/api/jobs').json()
+    assert set(idle) == {'curate', 'research'}
+    assert idle['curate']['state'] == 'idle'
+    resp = client.post('/api/jobs/curate', json={'hours': 2})
+    assert resp.status_code == 202, resp.text
+    assert resp.json()['kind'] == 'curate'
+    assert resp.json()['state'] in ('waiting', 'running', 'done')
+    jobs.wait(3)
+    assert calls == [('curate', {'hours': 2})]
+    resp = client.post('/api/jobs/research')
+    assert resp.status_code == 202
+    jobs.wait(3)
+    assert calls[-1] == ('research', {})
+    status = client.get('/api/jobs').json()
+    assert status['curate']['state'] == 'done'
+    assert status['research']['state'] == 'done'
+    assert 'counts' in status['curate']
+    assert client.post('/api/jobs/nope').status_code == 404
+    assert client.post('/api/jobs/curate', json={'hours': 'x'}).status_code == 422
+
+
+def test_default_jobs_rebuild_vault_after_each_run(out_root: Path):
+    from video_summarizer.jobs import Jobs
+
+    out_root.mkdir(parents=True, exist_ok=True)
+    rebuilt: list[int] = []
+    jobs = Jobs(out_root, runner=lambda kind, opts, log: None)
+    create_app(out_root, on_events=lambda: rebuilt.append(1), jobs=jobs)
+    jobs.submit('research')
+    jobs.wait(3)
+    assert rebuilt == [1]
+
+
+def test_ask_event_schedules_research_then_curate(out_root: Path):
+    calls: list = []
+    client, jobs = _jobs_client(out_root, calls)
+    ev = {'id': 'a1', 'ts': '2026-08-21T10:00:00Z', 'video': None, 'device': 'p', 'type': 'ask', 'text': 'new stuff'}
+    assert client.post('/api/feedback/events', json=[ev]).status_code == 200
+    _wait_for(lambda: len(calls) == 2)
+    jobs.wait(3)
+    assert [c[0] for c in calls] == ['research', 'curate']
+    # non-ask events do not trigger anything
+    calls.clear()
+    prog = {'id': 'p1', 'ts': '2026-08-21T10:00:01Z', 'video': 'v', 'device': 'p', 'type': 'progress', 'pos_s': 1}
+    client.post('/api/feedback/events', json=[prog])
+    import time
+
+    time.sleep(0.1)
+    jobs.wait(3)
+    assert calls == []
+
+
+def test_audio_ask_schedules_research_once_transcribed(out_root: Path):
+    calls: list = []
+    client, jobs = _jobs_client(out_root, calls, transcriber=lambda p: ('find talks about io_uring', 'en'))
+    resp = client.post(
+        '/api/feedback/audio',
+        data={'kind': 'ask', 'device': 'pixel'},
+        files={'audio': ('ask.m4a', b'\x00\x00\x00\x1cftypM4A ', 'audio/mp4')},
+    )
+    assert resp.status_code == 202
+    _wait_for(lambda: len(calls) == 2)
+    jobs.wait(3)
+    assert [c[0] for c in calls] == ['research', 'curate']
+
+
+def test_research_job_resolves_ask_with_ask_done(out_root: Path, monkeypatch):
+    """The research job runs vsum-research in-process here (fake agents): the ask gets an
+    ask_done event and the note's sidecar carries reason ask:<slug> for the curator."""
+    from video_summarizer import jobs as jobs_mod, research
+
+    monkeypatch.chdir(out_root.parent)  # never touch the repo's real out/ even if --out were ignored
+    vault = out_root / 'kb'
+    (vault / 'asks').mkdir(parents=True)
+    (vault / 'asks' / '2026-08-21-find-new.md').write_text(
+        '---\nid: ask-1\ndate: 2026-08-21\nstatus: open\n---\n# find new\n'
+    )
+    (vault / 'profile.md').write_text('# Profile\n')
+    (vault / 'rules.md').write_text('')
+
+    def fake_runner(brief: str, target: Path) -> None:
+        target.write_text(
+            json.dumps(
+                {'candidates': [{'url': 'https://youtu.be/abcdefghijk', 'title': 'T', 'why': 'w', 'confidence': 0.9}]}
+            )
+        )
+
+    monkeypatch.setattr(research, 'default_runners', lambda timeout: {'claude': fake_runner})
+    monkeypatch.setattr(research, '_yt_probe', lambda url: None)
+    monkeypatch.setenv('VSUM_JOB_LOCK_HELD', 'research')  # in-process: the Jobs thread holds the lock
+
+    def runner(kind: str, opts: dict, log: Path) -> None:
+        assert kind == 'research'
+        assert research.main(['--out', str(out_root), 'run', '--agents', 'claude']) == 0
+
+    jobs = jobs_mod.Jobs(out_root, runner=runner)
+    jobs.submit('research')
+    jobs.wait(5)
+    assert jobs.status()['research']['state'] == 'done', jobs.status()
+    events = TestClient(create_app(out_root, on_events=lambda: None, jobs=jobs)).get('/api/feedback/events').json()
+    done = [e for e in events if e['type'] == 'ask_done']
+    assert len(done) == 1
+    assert done[0]['ask'] == 'ask-1'
+    (sidecar,) = (vault / 'research').glob('*.json')
+    assert json.loads(sidecar.read_text())['reason'] == 'ask:2026-08-21-find-new'
+
+
+def test_manifest_reason_is_ask_tag_for_ask_driven_pick(out_root: Path):
+    run_dir = _make_agent_item(out_root, '2026-08-21-ab', 'x1')
+    (run_dir / 'curator.json').write_text(
+        json.dumps({'reason': 'ranker says', 'reason_tag': 'ask:2026-08-21-find-new', 'priority': 1})
+    )
+    other = _make_agent_item(out_root, '2026-08-21-ab', 'x2')
+    (other / 'curator.json').write_text(json.dumps({'reason': 'plain', 'priority': 2}))
+    items = {i['id']: i for i in list_manifest(out_root)}
+    assert items['x1']['reason'] == 'ask:2026-08-21-find-new'
+    assert items['x1']['ranker_reason'] == 'ranker says'
+    assert items['x1']['reason_tag'] == 'ask:2026-08-21-find-new'
+    assert items['x2']['reason'] == 'plain'
+    assert items['x2']['reason_tag'] is None
+
+
+def test_write_curator_keeps_reason_tag(tmp_path: Path):
+    from video_summarizer import recommend
+
+    run_dir = tmp_path / 'run'
+    (run_dir / 'v1').mkdir(parents=True)
+    (run_dir / 'v1' / 'meta.json').write_text('{"id": "v1"}')
+    recommend.write_curator(run_dir, {'id': 'v1', 'priority': 1, 'reason': 'r', 'reason_tag': 'ask:slug'})
+    assert json.loads((run_dir / 'v1' / 'curator.json').read_text())['reason_tag'] == 'ask:slug'
+
+
+# --- hallucination guard -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    'text', ['Thank you.', 'you', 'THANKS FOR WATCHING!', ' Субтитры сделал DimaTorzok ', 'Продолжение следует...']
+)
+def test_audio_filler_transcripts_are_no_speech(out_root: Path, text: str):
+    client = _audio_client(out_root, lambda p: (text, 'en'))
+    resp = client.post(
+        '/api/feedback/audio',
+        data={'kind': 'ask', 'device': 'pixel'},
+        files={'audio': ('n.wav', b'RIFF', 'audio/wav')},
+    )
+    assert resp.status_code == 202
+    (ev,) = client.get('/api/feedback/events').json()
+    assert ev['text'] == ''
+    assert ev['error'] == 'no speech'
+
+
+def test_audio_no_speech_does_not_schedule_research(out_root: Path):
+    calls: list = []
+    client, jobs = _jobs_client(out_root, calls, transcriber=lambda p: ('Thank you.', 'en'))
+    client.post(
+        '/api/feedback/audio',
+        data={'kind': 'ask', 'device': 'pixel'},
+        files={'audio': ('n.wav', b'RIFF', 'audio/wav')},
+    )
+    import time
+
+    time.sleep(0.1)
+    jobs.wait(3)
+    assert calls == []
+
+
+def test_speech_text_guards_short_and_no_speech_segments():
+    from video_summarizer.webapp import speech_text
+
+    assert speech_text([]) == ''
+    assert speech_text([{'start': 0, 'end': 0.6, 'text': 'hi', 'no_speech_prob': 0.1}]) == ''  # < 1 s
+    assert speech_text([{'start': 0, 'end': 2.0, 'text': ' hello ', 'no_speech_prob': 0.9}]) == ''
+    segs = [
+        {'start': 0, 'end': 2.0, 'text': ' hello', 'no_speech_prob': 0.9},
+        {'start': 2, 'end': 4.0, 'text': 'world ', 'no_speech_prob': 0.1},
+    ]
+    assert speech_text(segs) == 'hello world'
+    assert speech_text([{'start': 0, 'end': 3.0, 'text': 'plain'}]) == 'plain'
+
+
+def test_whisper_transcriber_applies_guard(tmp_path: Path, monkeypatch):
+    from video_summarizer import webapp
+
+    def fake_transcribe(audio: Path, work: Path, **kw) -> Path:
+        (work / 'transcript.json').write_text(json.dumps([{'start': 0, 'end': 0.5, 'text': 'Thank you.'}]))
+        (work / f'{audio.stem}.json').write_text(
+            json.dumps(
+                {'language': 'en', 'segments': [{'start': 0, 'end': 0.5, 'text': ' Thank you.', 'no_speech_prob': 0.2}]}
+            )
+        )
+        return work / 'transcript.txt'
+
+    monkeypatch.setattr(webapp, 'transcribe', fake_transcribe)
+    audio = tmp_path / 'clip.m4a'
+    audio.write_bytes(b'x')
+    assert webapp.whisper_transcriber()(audio) == ('', 'en')
+
+
+def test_runs_expose_started_time(tmp_path, monkeypatch):
+    from video_summarizer import nav
+
+    run = tmp_path / 'agents' / '2026-08-21-fin2'
+    run.mkdir(parents=True)
+    tree = nav.build_nav(tmp_path, set(), lambda _id: None)
+    assert tree['runs'][0]['started'].startswith('20')
+
+
+def test_runs_within_a_day_sorted_by_start_time(tmp_path):
+    import os
+
+    from video_summarizer import nav
+
+    agents = tmp_path / 'agents'
+    for name, offset in (('2026-08-21-a', 0), ('2026-08-21-b', 200), ('2026-08-21-c', 100), ('2026-08-20-z', 0)):
+        run = agents / name
+        run.mkdir(parents=True)
+        (run / 'x.txt').write_text('')
+        os.utime(run / 'x.txt', (1_000_000 + offset, 1_000_000 + offset))
+        os.utime(run, (1_000_000 + offset, 1_000_000 + offset))
+    tree = nav.build_nav(tmp_path, set(), lambda _id: None)
+    assert [r['name'] for r in tree['runs']] == ['2026-08-21-b', '2026-08-21-c', '2026-08-21-a', '2026-08-20-z']

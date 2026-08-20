@@ -50,4 +50,6 @@ data class Item(
     val assessTags: String = "[]",
     val overlaps: String = "[]",
     val links: String = "[]",
+    /** JSON array of [dev.vsum.listen.model.Segment] (v9): ad spans the player auto-skips; replaced on every sync. */
+    val segments: String = "[]",
 )

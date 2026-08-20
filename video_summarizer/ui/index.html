@@ -28,6 +28,11 @@
   body.collapsed aside { margin-left: calc(-1 * var(--side-w)); }
   .side-head { display: flex; align-items: center; gap: .4rem; padding: .7rem .6rem .5rem .8rem; }
   .side-head h1 { font-size: .95rem; font-weight: 600; margin: 0; flex: 1; letter-spacing: .01em; }
+  .find { display: flex; gap: .3rem; padding: 0 .6rem .3rem; }
+  .find input { flex: 1; min-width: 0; font: inherit; font-size: .8rem; padding: .3rem .5rem; border-radius: 6px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+  .jobs { font-size: .7rem; color: var(--fg-3); padding: 0 .8rem .4rem; min-height: 1em; }
+  .jobs .busy { color: var(--accent); }
   .ibtn { width: 1.8rem; height: 1.8rem; border-radius: 6px; display: inline-grid; place-items: center;
           color: var(--fg-2); font-size: 1rem; line-height: 1; }
   .ibtn:hover { background: var(--bg-hover); color: var(--fg); }
@@ -44,7 +49,10 @@
   .sec-head .n { margin-left: auto; font-weight: 500; color: var(--fg-3); }
   .chev { display: inline-block; width: .9rem; color: var(--fg-3); transition: transform .15s; font-size: .7rem; }
   .open > .sec-head .chev, .open > .run-head .chev { transform: rotate(90deg); }
-  .sec:not(.open) > .sec-body, .run:not(.open) > .run-body { display: none; }
+  .sec:not(.open) > .sec-body, .run:not(.open) > .run-body, .day:not(.open) > .run-body { display: none; }
+  .day { margin: .15rem 0 .15rem .2rem; }
+  .day > .run-body { margin-left: .6rem; }
+  .open > .day-head .chev { transform: rotate(90deg); }
 
   .run { margin: .15rem 0 .15rem .2rem; }
   .run-head { display: flex; align-items: center; gap: .35rem; width: 100%; text-align: left; padding: .3rem .4rem;
@@ -129,6 +137,11 @@
     <button class="ibtn" id="add" title="Add a video URL">+</button>
   </div>
   <div class="search"><input id="q" type="search" placeholder="Filter by title, channel, topic…" autocomplete="off"></div>
+  <form class="find" id="find" title="Ask the curator: a topic or question starts research + curation; empty = just look for new videos">
+    <input id="ask" type="text" placeholder="Find new: topic or question (empty = anything)" autocomplete="off">
+    <button type="submit" class="ibtn" id="go" title="Find new videos">➜</button>
+  </form>
+  <div class="jobs" id="jobs"></div>
   <div class="tree" id="tree"><div class="empty">Loading…</div></div>
 </aside>
 <main>
@@ -191,8 +204,14 @@ function age(published, fallbackIso, now = new Date()) {
   return `${Math.floor(d / 365)}y ago`;
 }
 // @age-end
-const runLabel = name => { const m = name.match(/^(\d{4}-\d{2}-\d{2})(?:-(\w+))?$/);
-  return m ? new Date(m[1]).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }) + (m[2] ? ` · ${m[2]}` : '') : name; };
+const runDay = name => { const m = name.match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : name; };
+const dayLabel = day => /^\d{4}-\d{2}-\d{2}$/.test(day)
+  ? new Date(day).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }) : day;
+const timeLabel = (name, started) => { const m = name.match(/^\d{4}-\d{2}-\d{2}(?:-(\w+))?$/);
+  const at = started ? new Date(started).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) : '';
+  return [at, m && m[1]].filter(Boolean).join(' · ') || name; };
+const runLabel = (name, started) => { const d = runDay(name); return d === name ? name : `${dayLabel(d)} · ${timeLabel(name, started)}`; };
 const matches = it => { const q = state.filter; if (!q) return true;
   return [it.title, it.channel, it.topic, it.id].some(v => v && v.toLowerCase().includes(q)); };
 function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2200); }
@@ -217,18 +236,31 @@ function renderTree() {
   h += `<div class="sec${state.open.has('runs') || state.filter ? ' open' : ''}">
     <button class="sec-head" data-toggle="runs"><span class="chev">▶</span>Runs<span class="n">${runs.length}</span></button>
     <div class="sec-body">`;
-  for (const r of runsVis) {
-    const done = r.items.filter(i => i.status === 'done').length;
-    const key = 'run:' + r.name;
-    const open = state.open.has(key) || state.filter || (state.route && state.route.dir.startsWith(r.path));
-    const dActive = state.route && state.route.dir === r.path ? ' active' : '';
-    h += `<div class="run${open ? ' open' : ''}">
-      <button class="run-head" data-toggle="${esc(key)}"><span class="chev">▶</span><span class="name">${esc(runLabel(r.name))}</span>
-        <span class="n" title="summarized / picked">${done}/${r.items.length}</span></button>
-      <div class="run-body">
-        <a class="node digest${dActive}" href="#/${enc(r.path)}"><span class="dot"></span>
-          <span class="t"><span class="title">Digest</span><span class="sub">${esc(r.name)} · ${esc(fmtDate(r.date))}</span></span></a>
-        ${r.vis.map(it => nodeHtml(it, r.path)).join('')}</div></div>`;
+  const byDay = new Map();
+  for (const r of runsVis) { const d = runDay(r.name); if (!byDay.has(d)) byDay.set(d, []); byDay.get(d).push(r); }
+  for (const [day, rs] of byDay) {
+    const dkey = 'day:' + day;
+    const dOpen = state.open.has(dkey) || state.filter || rs.some(r => state.route && state.route.dir.startsWith(r.path));
+    const dDone = rs.reduce((n, r) => n + r.items.filter(i => i.status === 'done').length, 0);
+    const dAll = rs.reduce((n, r) => n + r.items.length, 0);
+    h += `<div class="day${dOpen ? ' open' : ''}">
+      <button class="run-head day-head" data-toggle="${esc(dkey)}"><span class="chev">▶</span><span class="name">${esc(dayLabel(day))}</span>
+        <span class="n" title="summarized / picked">${rs.length > 1 ? rs.length + ' runs · ' : ''}${dDone}/${dAll}</span></button>
+      <div class="run-body">`;
+    for (const r of rs) {
+      const done = r.items.filter(i => i.status === 'done').length;
+      const key = 'run:' + r.name;
+      const open = state.open.has(key) || state.filter || (state.route && state.route.dir.startsWith(r.path));
+      const dActive = state.route && state.route.dir === r.path ? ' active' : '';
+      h += `<div class="run${open ? ' open' : ''}">
+        <button class="run-head" data-toggle="${esc(key)}"><span class="chev">▶</span><span class="name">${esc(timeLabel(r.name, r.started))}</span>
+          <span class="n" title="summarized / picked">${done}/${r.items.length}</span></button>
+        <div class="run-body">
+          <a class="node digest${dActive}" href="#/${enc(r.path)}"><span class="dot"></span>
+            <span class="t"><span class="title">Digest</span><span class="sub">${esc(r.name)} · ${esc(fmtDate(r.date))}</span></span></a>
+          ${r.vis.map(it => nodeHtml(it, r.path)).join('')}</div></div>`;
+    }
+    h += '</div></div>';
   }
   if (!runsVis.length) h += '<div class="empty">No curator runs.</div>';
   h += '</div></div>';
@@ -269,12 +301,12 @@ function renderMain() {
   const defaultTab = avail[0] ? avail[0][0] : '*';
   const tab = r.file && (files.includes(r.file) || r.file === '*') ? r.file : defaultTab;
   const tabDef = tabDefs.find(([f]) => f === tab) || ['*', 'Files', 'files'];
-  const title = r.kind === 'run' ? runLabel(it.name) : it ? it.title : r.dir.split('/').pop();
+  const title = r.kind === 'run' ? runLabel(it.name, it.started) : it ? it.title : r.dir.split('/').pop();
 
   // breadcrumbs
   const c = [];
   if (r.kind === 'run') c.push('<span class="c">Runs</span><span class="sep">›</span>');
-  else if (r.run) c.push(`<span class="c"><a href="#/${enc(r.run.path)}">${esc(runLabel(r.run.name))}</a></span><span class="sep">›</span>`);
+  else if (r.run) c.push(`<span class="c"><a href="#/${enc(r.run.path)}">${esc(runLabel(r.run.name, r.run.started))}</a></span><span class="sep">›</span>`);
   else if (r.kind === 'item') c.push('<span class="c">Mine</span><span class="sep">›</span>');
   c.push(`<span class="cur" title="${esc(title)}">${esc(title)}</span>`);
   crumbs.innerHTML = c.join('');
@@ -365,10 +397,38 @@ $('#add').onclick = async () => {
   await fetch('/api/videos', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }) });
   toast('Queued'); state.open.add('mine'); saveOpen(); loadNav();
 };
+// "Find new": a question/topic becomes an `ask` event (research -> curate start on their own ~30 s later);
+// an empty request just runs a curate job for anything new.
+const uuid = () => crypto.randomUUID ? crypto.randomUUID()
+  : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); });
+const post = (url, body) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+$('#find').onsubmit = async e => {
+  e.preventDefault();
+  const text = $('#ask').value.trim();
+  let r;
+  if (text) {
+    r = await post('/api/feedback/events', [{ id: uuid(), ts: new Date().toISOString(), device: 'web', type: 'ask', video: null, text }]);
+    if (r.ok) { $('#ask').value = ''; toast('Asked — research, then curation, start shortly'); }
+  } else {
+    r = await post('/api/jobs/curate', {});
+    if (r.ok) toast('Looking for new videos…');
+  }
+  if (!r.ok) toast(`Failed: ${(await r.text()).slice(0, 120)}`);
+  loadJobs();
+};
+async function loadJobs() {
+  let j; try { j = await (await fetch('/api/jobs', { cache: 'no-store' })).json(); } catch { return; }
+  const part = k => { const s = j[k] || {}; const busy = ['running', 'waiting'].includes(s.state);
+    const extra = busy && s.progress ? ` — ${s.progress.slice(0, 60)}` : s.state === 'failed' && s.error ? ` — ${s.error.slice(0, 60)}` : '';
+    return `<span class="${busy ? 'busy' : ''}">${k}: ${s.state || 'idle'}${s.queued ? ' +1' : ''}${esc(extra)}</span>`; };
+  $('#jobs').innerHTML = ['research', 'curate'].map(part).join(' · ');
+}
 // on narrow screens, choosing something closes the drawer
 $('#tree').addEventListener('click', e => { if (e.target.closest('.node') && innerWidth < 760) setCollapsed(true); });
 loadNav();
-setInterval(loadNav, 5000);  // background jobs finish on their own; keep the tree fresh without losing the selection
+loadJobs();
+setInterval(loadNav, 5000);
+setInterval(loadJobs, 5000);  // background jobs finish on their own; keep the tree fresh without losing the selection
 </script>
 </body>
 </html>

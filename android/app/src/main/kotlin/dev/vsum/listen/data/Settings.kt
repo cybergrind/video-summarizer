@@ -33,6 +33,19 @@ class Settings(context: Context) {
         get() = prefs.getString("queue_sort", null)
         set(v) = prefs.edit().putString("queue_sort", v).apply()
 
+    /** auto-skip ad segments (sponsor etc.) during playback; read by PlaybackService on every tick. */
+    var skipAds: Boolean
+        get() = prefs.getBoolean("skip_ads", true)
+        set(v) = prefs.edit().putBoolean("skip_ads", v).apply()
+
+    /** segment categories the player skips; default [dev.vsum.listen.logic.DEFAULT_SKIP_CATEGORIES]. */
+    var skipCategories: Set<String>
+        get() = prefs.getStringSet("skip_categories", null)?.toSet() ?: dev.vsum.listen.logic.DEFAULT_SKIP_CATEGORIES
+        set(v) = prefs.edit().putStringSet("skip_categories", v.toSet()).apply()
+
+    /** [skipCategories] when [skipAds] is on, else nothing. */
+    val enabledSkipCategories: Set<String> get() = if (skipAds) skipCategories else emptySet()
+
     var lastSync: String?
         get() = prefs.getString("last_sync", null)
         set(v) = prefs.edit().putString("last_sync", v).apply()

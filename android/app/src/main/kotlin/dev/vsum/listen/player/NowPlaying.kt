@@ -15,12 +15,24 @@ class NowPlaying : Player.Listener {
     private val _id = MutableStateFlow<String?>(null)
     val id: StateFlow<String?> = _id
 
+    /** Mirrors [Player.isPlaying] so the queue's now-playing bar and the player screen show one truth (notification included). */
+    private val _playing = MutableStateFlow(false)
+    val playing: StateFlow<Boolean> = _playing
+
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
         _id.value = mediaItem?.mediaId
     }
 
+    override fun onIsPlayingChanged(isPlaying: Boolean) {
+        _playing.value = isPlaying
+    }
+
     fun set(id: String?) {
         _id.value = id
+    }
+
+    fun setPlaying(playing: Boolean) {
+        _playing.value = playing
     }
 }
 

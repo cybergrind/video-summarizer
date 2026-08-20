@@ -29,6 +29,7 @@ from pathlib import Path
 
 from video_summarizer.download import DEFAULT_COOKIES_FROM_BROWSER, _probe
 from video_summarizer.feedback import append_events, disputed_ids, effective_state, load_events
+from video_summarizer.jobs import JobBusy, job_lock
 from video_summarizer.kb import KB_DIR, context, slugify
 from video_summarizer.sources import frontmatter, vault_exposure
 
@@ -509,8 +510,25 @@ def default_runners(timeout: float = DEFAULT_TIMEOUT) -> dict[str, Runner]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entry: one research run at a time (lock shared with the web app's job runner)."""
+    out = Path('out')
+    for i, arg in enumerate(argv if argv is not None else sys.argv[1:]):
+        if arg == '--out':
+            out = Path((argv if argv is not None else sys.argv[1:])[i + 1])
+        elif arg.startswith('--out='):
+            out = Path(arg.split('=', 1)[1])
+    try:
+        with job_lock(out, 'research', block=False):
+            return _main(argv)
+    except JobBusy as exc:
+        print(exc, file=sys.stderr)
+        return 2
+
+
+def _main(argv: list[str] | None = None) -> int:
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument('--out', type=Path, default=Path('out'))
+    # SUPPRESS: the subparser's copy must not override `--out` given before the subcommand.
+    common.add_argument('--out', type=Path, default=argparse.SUPPRESS, help='output root (default: ./out)')
     ap = argparse.ArgumentParser(
         prog='vsum-research',
         description=__doc__,
@@ -524,6 +542,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument('--agents', default=','.join(DEFAULT_AGENTS))
     p_run.add_argument('--timeout', type=float, default=DEFAULT_TIMEOUT, help='per-agent seconds')
     args = ap.parse_args(argv)
+    args.out = getattr(args, 'out', Path('out'))
     logging.basicConfig(
         level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s', datefmt='%H:%M:%S'
     )

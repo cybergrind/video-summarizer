@@ -1,0 +1,193 @@
+import json
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from video_summarizer import jobs as jobs_mod
+from video_summarizer.jobs import JobBusy, Jobs, command, job_lock, next_run
+
+
+def _wait(pred, timeout: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not pred():
+        if time.monotonic() > deadline:
+            raise AssertionError('timed out')
+        time.sleep(0.01)
+
+
+def test_single_flight_and_queued_at_most_once(tmp_path: Path):
+    calls: list[tuple[str, dict]] = []
+    release = threading.Event()
+
+    def runner(kind: str, opts: dict, log: Path) -> None:
+        calls.append((kind, opts))
+        log.write_text('working\n')
+        release.wait(3)
+
+    jobs = Jobs(tmp_path, runner=runner)
+    first = jobs.submit('curate', {'hours': 2})
+    assert first['state'] in ('waiting', 'running')
+    _wait(lambda: len(calls) == 1)
+    assert jobs.submit('curate')['queued'] is True
+    assert jobs.submit('curate', {'hours': 1})['queued'] is True  # coalesces, not a second queue entry
+    assert jobs.status()['curate']['queued'] is True
+    assert jobs.status()['curate']['state'] == 'running'
+    assert jobs.status()['curate']['progress'] == 'working'
+    release.set()
+    jobs.wait(3)
+    assert [c[0] for c in calls] == ['curate', 'curate']
+    assert calls[1][1] == {'hours': 1}  # the latest opts win
+    status = jobs.status()['curate']
+    assert status['state'] == 'done'
+    assert status['queued'] is False
+    assert status['error'] is None
+    on_disk = json.loads((tmp_path / 'jobs' / 'curate.json').read_text())
+    assert on_disk['state'] == 'done'
+    assert on_disk['started']
+    assert on_disk['finished']
+    assert (tmp_path / 'jobs' / 'curate.log').read_text() == 'working\n'
+
+
+def test_kinds_run_independently_and_unknown_kind_rejected(tmp_path: Path):
+    started: list[str] = []
+    jobs = Jobs(tmp_path, runner=lambda kind, opts, log: started.append(kind))
+    jobs.submit('curate')
+    jobs.submit('research')
+    jobs.wait(3)
+    assert sorted(started) == ['curate', 'research']
+    with pytest.raises(ValueError, match='unknown job kind'):
+        jobs.submit('nope')
+
+
+def test_failure_recorded(tmp_path: Path):
+    def runner(kind: str, opts: dict, log: Path) -> None:
+        raise RuntimeError('boom')
+
+    jobs = Jobs(tmp_path, runner=runner)
+    jobs.submit('research')
+    jobs.wait(3)
+    status = jobs.status()['research']
+    assert status['state'] == 'failed'
+    assert 'boom' in status['error']
+    assert json.loads((tmp_path / 'jobs' / 'research.json').read_text())['error'] == status['error']
+    # a failed job can be resubmitted
+    assert jobs.submit('research')['state'] in ('waiting', 'running')
+    jobs.wait(3)
+
+
+def test_lock_respected_against_cli(tmp_path: Path):
+    calls: list[str] = []
+    jobs = Jobs(tmp_path, runner=lambda kind, opts, log: calls.append(kind))
+    with job_lock(tmp_path, 'curate'):
+        # a CLI run holds the lock: the server job waits instead of overlapping
+        jobs.submit('curate')
+        time.sleep(0.1)
+        assert calls == []
+        assert jobs.status()['curate']['state'] == 'waiting'
+        with pytest.raises(JobBusy), job_lock(tmp_path, 'curate', block=False):
+            pass
+    jobs.wait(3)
+    assert calls == ['curate']
+    assert jobs.status()['curate']['state'] == 'done'
+
+
+def test_on_done_hook_fires_for_success_and_failure(tmp_path: Path):
+    seen: list[tuple[str, bool]] = []
+
+    def runner(kind: str, opts: dict, log: Path) -> None:
+        if kind == 'research':
+            raise RuntimeError('x')
+
+    jobs = Jobs(tmp_path, runner=runner, on_done=lambda kind, ok: seen.append((kind, ok)))
+    jobs.submit('curate')
+    jobs.submit('research')
+    jobs.wait(3)
+    assert sorted(seen) == [('curate', True), ('research', False)]
+
+
+def test_then_chains_next_job_only_on_success(tmp_path: Path):
+    calls: list[tuple[str, dict]] = []
+
+    def runner(kind: str, opts: dict, log: Path) -> None:
+        calls.append((kind, opts))
+        if opts.get('fail'):
+            raise RuntimeError('no')
+
+    jobs = Jobs(tmp_path, runner=runner)
+    jobs.submit('research', then=('curate', {'hours': 1}))
+    jobs.wait(3)
+    assert calls == [('research', {}), ('curate', {'hours': 1})]
+    calls.clear()
+    jobs.submit('research', {'fail': True}, then=('curate', {}))
+    jobs.wait(3)
+    assert calls == [('research', {'fail': True})]
+
+
+def test_command_lines():
+    assert command('curate', {'hours': 2})[-4:] == ['video_summarizer.recommend', '--out', 'out', '--hours', '2'][-4:]
+    cmd = command('curate', {}, out_root=Path('/o'))
+    assert cmd[1:] == ['-m', 'video_summarizer.recommend', '--out', '/o']
+    cmd = command('research', {'questions': 2}, out_root=Path('/o'))
+    assert cmd[1:] == ['-m', 'video_summarizer.research', '--out', '/o', 'run', '--questions', '2']
+    assert command('research', {}, out_root=Path('/o'))[1:] == ['-m', 'video_summarizer.research', '--out', '/o', 'run']
+
+
+def test_subprocess_runner_logs_output_and_sets_lock_env(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(
+        jobs_mod,
+        'command',
+        lambda kind, opts, out_root: ['sh', '-c', 'echo hi; echo "lock=$VSUM_JOB_LOCK_HELD" >&2; exit ${CODE:-0}'],
+    )
+    run = jobs_mod.subprocess_runner(tmp_path)
+    log = tmp_path / 'x.log'
+    run('curate', {}, log)
+    assert log.read_text() == '$ sh -c echo hi; echo "lock=$VSUM_JOB_LOCK_HELD" >&2; exit ${CODE:-0}\nhi\nlock=curate\n'
+    monkeypatch.setenv('CODE', '3')
+    with pytest.raises(RuntimeError, match='exit 3'):
+        run('curate', {}, log)
+
+
+def test_counts_from_latest_run_and_vault(tmp_path: Path):
+    run = tmp_path / 'agents' / '2026-08-20-ab'
+    (run / 'a').mkdir(parents=True)
+    (run / 'b').mkdir()
+    (run / 'picks.json').write_text('[{"id":"a"},{"id":"b"}]')
+    (run / 'a' / 'summary.html').write_text('<!DOCTYPE html><html><body>ok</body></html>')
+    (tmp_path / 'agents' / '2026-08-19-zz').mkdir()
+    asks = tmp_path / 'kb' / 'asks'
+    asks.mkdir(parents=True)
+    (asks / 'x.md').write_text('---\nid: 1\nstatus: open\n---\n# x\n')
+    (asks / 'y.md').write_text('---\nid: 2\nstatus: done\n---\n# y\n')
+    (tmp_path / 'kb' / 'research').mkdir()
+    (tmp_path / 'kb' / 'research' / '2026-08-20-x.md').write_text('# n\n')
+    assert jobs_mod.counts(tmp_path, 'curate') == {'run': '2026-08-20-ab', 'picks': 2, 'summarized': 1}
+    assert jobs_mod.counts(tmp_path, 'research') == {'open_asks': 1, 'notes': 1}
+    assert jobs_mod.counts(tmp_path / 'nothing', 'curate') == {}
+
+
+def test_next_run_daily_and_every():
+    now = datetime(2026, 8, 21, 10, 0)
+    assert next_run(now, at='11:30', every=None) == datetime(2026, 8, 21, 11, 30)
+    assert next_run(now, at='09:00', every=None) == datetime(2026, 8, 22, 9, 0)
+    assert next_run(now, at=None, every=6) == datetime(2026, 8, 21, 16, 0)
+    assert next_run(now, at='12:00', every=1) == datetime(2026, 8, 21, 11, 0)
+    assert next_run(now, at=None, every=None) is None
+    with pytest.raises(ValueError, match='HH:MM'):
+        next_run(now, at='25:99', every=None)
+
+
+def test_schedule_submits_curate_when_due(tmp_path: Path):
+    calls: list[str] = []
+    jobs = Jobs(tmp_path, runner=lambda kind, opts, log: calls.append(kind))
+    clock = [datetime(2026, 8, 21, 10, 0)]
+    thread = jobs_mod.schedule(jobs, at=None, every=1, tick=0.01, now=lambda: clock[0])
+    time.sleep(0.05)
+    assert calls == []
+    clock[0] = datetime(2026, 8, 21, 11, 0, 1)
+    _wait(lambda: calls == ['curate'])
+    time.sleep(0.05)
+    assert calls == ['curate']  # not re-fired until the next slot
+    assert thread.daemon

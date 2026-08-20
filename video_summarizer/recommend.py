@@ -31,6 +31,7 @@ from pathlib import Path
 from video_summarizer import kb, sources
 from video_summarizer.download import DEFAULT_COOKIES_FROM_BROWSER, _base_args, download_audio
 from video_summarizer.feedback import history_lines, load_events
+from video_summarizer.jobs import JobBusy, job_lock
 from video_summarizer.kb import KB_DIR, slugify
 from video_summarizer.pipeline import process
 from video_summarizer.research import RESEARCH_DIR, disputed, exposure_ids
@@ -703,6 +704,7 @@ CURATOR_KEYS = (
     'upload_date',
     'duration',
     'reason',
+    'reason_tag',
     'priority',
     'sources',
     'trend',
@@ -1040,6 +1042,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entry: one curate run at a time (lock shared with the web app's job runner)."""
+    out = Path('out')
+    for i, arg in enumerate(argv if argv is not None else sys.argv[1:]):
+        if arg == '--out':
+            out = Path((argv if argv is not None else sys.argv[1:])[i + 1])
+        elif arg.startswith('--out='):
+            out = Path(arg.split('=', 1)[1])
+    try:
+        with job_lock(out, 'curate', block=False):
+            return _main(argv)
+    except JobBusy as exc:
+        print(exc, file=sys.stderr)
+        return 2
+
+
+def _main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(
         level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s', datefmt='%H:%M:%S'

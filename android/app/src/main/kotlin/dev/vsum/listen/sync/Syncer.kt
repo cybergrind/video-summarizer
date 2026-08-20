@@ -11,6 +11,7 @@ import dev.vsum.listen.logic.queueOrder
 import dev.vsum.listen.model.Events
 import dev.vsum.listen.model.UploadState
 import dev.vsum.listen.model.ManifestItem
+import dev.vsum.listen.model.segmentsJson
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -54,6 +55,7 @@ fun mergeManifest(local: List<Item>, manifest: List<ManifestItem>): List<Item> {
             reason = m.reason, assessReason = m.assessReason,
             tags = old?.tags ?: "", disputed = old?.disputed ?: false,
             reasonTags = listJson(m.reasonTags), assessTags = listJson(m.assessTags), overlaps = listJson(m.overlaps), links = listJson(m.links),
+            segments = segmentsJson(m.segments),
         )
     }
 }

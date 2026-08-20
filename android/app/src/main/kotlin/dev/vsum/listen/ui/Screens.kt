@@ -35,6 +35,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -57,7 +58,18 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.vsum.listen.data.Item
+import dev.vsum.listen.logic.adCaption
 import dev.vsum.listen.logic.ageLabel
+import dev.vsum.listen.model.SEGMENT_CATEGORIES
+import dev.vsum.listen.model.Segment
+import dev.vsum.listen.model.segmentsFrom
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Switch
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import dev.vsum.listen.logic.formatClock
 import dev.vsum.listen.logic.formatCompact
 import dev.vsum.listen.logic.formatUnplayed
@@ -131,20 +143,47 @@ fun QueueScreen(vm: ListenViewModel) {
                 }
             }
             HorizontalDivider()
+            NowPlayingBar(vm, items)
             if (items.isEmpty()) {
                 Text("Nothing yet. Press Sync.", Modifier.padding(16.dp), color = MaterialTheme.typography.bodyMedium.color)
             }
             val maxViews = items.mapNotNull { it.views }.maxOrNull()
-            LazyColumn(state = vm.queueListState) {
-                items(items, key = { it.id }) { item ->
-                    QueueRow(
-                        item, items, maxViews, onClick = { vm.play(item) }, onToggleSkip = { vm.setSkipped(item, !item.skipped) },
-                        onFeedback = { vm.feedbackFor = item.id }, onDispute = { vm.dispute(item) },
-                    )
+            // pull down = the Sync button (same action, indicator mirrors vm.syncing)
+            PullToRefreshBox(isRefreshing = vm.pullRefresh.refreshing, onRefresh = { vm.pullRefresh.onPull() }, modifier = Modifier.fillMaxSize()) {
+                LazyColumn(state = vm.queueListState, modifier = Modifier.fillMaxSize()) {
+                    items(items, key = { it.id }) { item ->
+                        QueueRow(
+                            item, items, maxViews, adCaption(segmentsFrom(item.segments), vm.enabledSkipCategories), onClick = { vm.play(item) }, onToggleSkip = { vm.setSkipped(item, !item.skipped) },
+                            onFeedback = { vm.feedbackFor = item.id }, onDispute = { vm.dispute(item) },
+                        )
+                    }
                 }
             }
         }
     }
+}
+
+/**
+ * Compact now-playing bar on the queue (bug report: "I need a button on the home screen to stop playback"):
+ * title · play/pause, shown whenever the controller has a media item; tapping the title opens the player without
+ * restarting the item ([ListenViewModel.play] → NavigateOnly).
+ */
+@Composable
+private fun NowPlayingBar(vm: ListenViewModel, items: List<Item>) {
+    val nowPlaying by vm.nowPlaying.id.collectAsStateWithLifecycle()
+    val playing by vm.nowPlaying.playing.collectAsStateWithLifecycle()
+    val item = nowPlaying?.let { id -> items.firstOrNull { it.id == id } } ?: return
+    Row(
+        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.secondaryContainer).padding(start = 16.dp, end = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).clickable { vm.play(item) }.padding(vertical = 8.dp)) {
+            Text(if (playing) "Now playing" else "Paused", style = MaterialTheme.typography.labelSmall)
+            Text(item.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+        }
+        Button(onClick = { vm.togglePlayPause() }, contentPadding = PaddingValues(horizontal = 16.dp)) { Text(if (playing) "Pause" else "Play") }
+    }
+    HorizontalDivider()
 }
 
 /** Sort control: priority (default) · rating · age, each tap-able again to reverse. */
@@ -190,7 +229,7 @@ private fun ContinueCard(item: Item, enabled: Boolean, onClick: () -> Unit) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun QueueRow(item: Item, all: List<Item>, maxViews: Long?, onClick: () -> Unit, onToggleSkip: () -> Unit, onFeedback: () -> Unit, onDispute: () -> Unit) {
+private fun QueueRow(item: Item, all: List<Item>, maxViews: Long?, ads: String?, onClick: () -> Unit, onToggleSkip: () -> Unit, onFeedback: () -> Unit, onDispute: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().alpha(if (item.skipped) 0.4f else 1f),
         verticalAlignment = Alignment.CenterVertically,
@@ -207,7 +246,7 @@ private fun QueueRow(item: Item, all: List<Item>, maxViews: Long?, onClick: () -
                 else -> "not downloaded"
             }
             Text(
-                listOfNotNull(item.channel, ageLabel(item.published), item.duration?.let { formatClock(it) }, status)
+                listOfNotNull(item.channel, ageLabel(item.published), item.duration?.let { formatClock(it) }, status, ads)
                     .joinToString("  ·  "),
                 style = MaterialTheme.typography.bodySmall,
             )
@@ -311,6 +350,7 @@ fun PlayerScreen(vm: ListenViewModel, openedId: String) {
                 value = if (total > 0) (positionMs.toFloat() / total).coerceIn(0f, 1f) else 0f,
                 onValueChange = { f -> controller?.seekTo((f * total).toLong()); positionMs = (f * total).toLong() },
             )
+            SegmentMarkers(segmentsFrom(item.segments), total / 1000.0, vm.enabledSkipCategories)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(formatClock(positionMs / 1000.0))
                 Text(formatClock(total / 1000.0))
@@ -320,7 +360,7 @@ fun PlayerScreen(vm: ListenViewModel, openedId: String) {
                 OutlinedButton(onClick = { controller?.seekTo((positionMs - 15_000).coerceAtLeast(0)) }) { Text("-15 s") }
                 Button(onClick = {
                     val c = controller ?: return@Button
-                    if (c.currentMediaItem?.mediaId != item.id) vm.play(item) else if (c.isPlaying) c.pause() else c.play()
+                    if (c.currentMediaItem?.mediaId != item.id) vm.play(item) else vm.togglePlayPause()
                 }) { Text(if (playing) "Pause" else "Play", fontSize = 18.sp) }
                 OutlinedButton(onClick = { controller?.seekTo(positionMs + 15_000) }) { Text("+15 s") }
                 OutlinedButton(onClick = { vm.next() }) { Text("⏭") }
@@ -347,6 +387,33 @@ fun PlayerScreen(vm: ListenViewModel, openedId: String) {
                 if (isDisputable(item)) OutlinedButton(onClick = { vm.dispute(item) }) { Text("Disagree with ${item.verdict}") }
             }
             if (item.notes.isNotBlank()) Text("Notes: ${item.notes}", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+/** Colour per segment category (seek-bar markers and the Settings chips). */
+fun segmentColor(category: String): Color = when (category) {
+    "sponsor" -> Color(0xFF2ECC71)
+    "selfpromo" -> Color(0xFFF1C40F)
+    "interaction" -> Color(0xFFB06AFF)
+    "intro" -> Color(0xFF00BCD4)
+    "outro" -> Color(0xFF0D47A1)
+    "preview" -> Color(0xFF3F8EF7)
+    else -> Color(0xFF9E9E9E)   // filler
+}
+
+/** Thin bar under the seek slider: one coloured span per segment; spans in a disabled category are drawn faded. */
+@Composable
+private fun SegmentMarkers(segments: List<Segment>, totalS: Double, enabled: Set<String>) {
+    if (segments.isEmpty() || totalS <= 0) return
+    Canvas(Modifier.fillMaxWidth().height(6.dp)) {
+        segments.forEach { s ->
+            val x0 = (s.startS / totalS).coerceIn(0.0, 1.0).toFloat() * size.width
+            val x1 = (s.endS / totalS).coerceIn(0.0, 1.0).toFloat() * size.width
+            drawRect(
+                segmentColor(s.category).copy(alpha = if (s.category in enabled) 1f else 0.3f),
+                topLeft = Offset(x0, 0f), size = Size((x1 - x0).coerceAtLeast(2f), size.height),
+            )
         }
     }
 }
@@ -394,6 +461,25 @@ fun SettingsScreen(vm: ListenViewModel) {
         Column(Modifier.padding(pad).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedTextField(baseUrl, { baseUrl = it }, label = { Text("Server base URL") }, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(device, { device = it }, label = { Text("Device name") }, modifier = Modifier.fillMaxWidth())
+            HorizontalDivider()
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Column(Modifier.weight(1f)) {
+                    Text("Skip ads", style = MaterialTheme.typography.bodyLarge)
+                    Text("Jump over sponsor segments while playing (SponsorBlock + LLM marks)", style = MaterialTheme.typography.bodySmall)
+                }
+                Switch(checked = vm.skipAds, onCheckedChange = { vm.toggleSkipAds(it) })
+            }
+            @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                SEGMENT_CATEGORIES.forEach { c ->
+                    FilterChip(
+                        selected = c in vm.skipCategories, enabled = vm.skipAds,
+                        onClick = { vm.setSkipCategory(c, c !in vm.skipCategories) },
+                        label = { Text(c) },
+                        leadingIcon = { Box(Modifier.width(10.dp).height(10.dp).clip(RoundedCornerShape(5.dp)).background(segmentColor(c))) },
+                    )
+                }
+            }
             Button(onClick = {
                 vm.settings.baseUrl = baseUrl
                 vm.settings.device = device

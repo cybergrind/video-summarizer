@@ -29,8 +29,10 @@ from video_summarizer.feedback import (
     retired_ids,
     validate_event,
 )
+from video_summarizer.jobs import JOB_KINDS, Jobs, schedule
 from video_summarizer.nav import build_nav, list_dir
 from video_summarizer.pipeline import process
+from video_summarizer.segments import load_segments
 from video_summarizer.summarize import looks_like_html
 from video_summarizer.transcribe import transcribe
 
@@ -62,12 +64,27 @@ AUDIO_NOTE_TYPES = {
 AUDIO_NOTE_EXTS = {'m4a', 'ogg', 'wav'}
 AUDIO_KINDS = {'note': 'audio_note', 'ask': 'ask'}  # form field `kind` -> appended event type
 
+# Hallucination guard for audio notes: whisper invents these on silence / very short clips.
+MIN_SPEECH_S = 1.0
+NO_SPEECH_PROB = 0.6
+FILLER_RE = re.compile(
+    r'^(thank you|thanks|thank you for watching|thanks for watching|you|bye|so|the end|'
+    r'субтитры.*|продолжение следует|спасибо за просмотр|спасибо)[\s.!…]*$',
+    re.IGNORECASE,
+)
+ASK_DELAY_S = 30.0  # debounce between an accepted ask and the research job it triggers
+
 # Transcriber for audio notes: audio path -> (text, language code).
 Transcriber = Callable[[Path], tuple[str, str]]
 
 
 class AddRequest(BaseModel):
     url: str
+
+
+class JobRequest(BaseModel):
+    hours: float | None = None  # curate: listening budget
+    questions: int | None = None  # research: how many questions
 
 
 def _title(run_dir: Path) -> str:
@@ -170,6 +187,7 @@ def _manifest_item(out_root: Path, run_dir: Path) -> dict | None:
     curator = _read_json(run_dir / CURATOR_NAME)
     assessed = curator.get('assessed') if isinstance(curator.get('assessed'), dict) else {}
     ranker_priority = curator.get('priority')
+    reason_tag = curator.get('reason_tag')
     path = run_dir.relative_to(out_root).as_posix()
     return {
         'id': info.get('id') or run_dir.name.split('-')[0],
@@ -180,7 +198,10 @@ def _manifest_item(out_root: Path, run_dir: Path) -> dict | None:
         'ranker_priority': ranker_priority,
         'verdict': assessed.get('verdict'),
         'assess_reason': assessed.get('reason'),
-        'reason': curator.get('reason'),
+        # An ask-driven pick (research on an `ask`) carries reason ask:<slug>; the ranker's text moves aside.
+        'reason': reason_tag if str(reason_tag).startswith('ask:') else curator.get('reason'),
+        'ranker_reason': curator.get('reason'),
+        'reason_tag': reason_tag,
         'reason_tags': _str_list(curator.get('reason_tags')),
         'links': _str_list(curator.get('links')),
         'explore': bool(curator.get('explore')),
@@ -196,6 +217,7 @@ def _manifest_item(out_root: Path, run_dir: Path) -> dict | None:
         'audio_url': f'/out/{path}/{AUDIO_NAME}',
         'transcript_url': f'/out/{path}/{TRANSCRIPT_NAME}',
         'summary_url': f'/out/{path}/{SUMMARY_HTML}',
+        'segments': load_segments(run_dir),
         'position_s': 0,
         'notes': [],
     }
@@ -251,6 +273,27 @@ def _process_logging(url: str, out_root: Path, **opts: object) -> None:
         log.exception('Failed to process %s', url)
 
 
+def is_filler(text: str) -> bool:
+    """True for known whisper filler ("Thank you.", "you", "Субтитры …"): treated as no speech."""
+    return bool(FILLER_RE.fullmatch(text.strip()))
+
+
+def speech_text(segments: list[dict]) -> str:
+    """Join segment texts, or '' when whisper most likely heard nothing: no segments, less than
+    MIN_SPEECH_S of audio, or every segment's no_speech_prob above NO_SPEECH_PROB."""
+    if not segments:
+        return ''
+    try:
+        if float(segments[-1].get('end') or 0) < MIN_SPEECH_S:
+            return ''
+    except TypeError, ValueError:
+        pass
+    probs = [float(s['no_speech_prob']) for s in segments if isinstance(s.get('no_speech_prob'), int | float)]
+    if probs and len(probs) == len(segments) and min(probs) > NO_SPEECH_PROB:
+        return ''
+    return ' '.join(str(s.get('text') or '').strip() for s in segments if str(s.get('text') or '').strip())
+
+
 def whisper_transcriber(model: str = 'large-v3-turbo', device: str = 'cuda') -> Transcriber:
     """Audio-note transcriber on the pipeline's whisper path. Whisper's raw output
     lands in a sibling directory named after the file (it carries the language)."""
@@ -259,9 +302,12 @@ def whisper_transcriber(model: str = 'large-v3-turbo', device: str = 'cuda') -> 
         work = audio.with_suffix('')
         work.mkdir(parents=True, exist_ok=True)
         transcribe(audio, work, model=model, device=device)
-        segments = json.loads((work / 'transcript.json').read_text())
         raw = _read_json(work / f'{audio.stem}.json')
-        return ' '.join(seg['text'] for seg in segments if seg['text']).strip(), str(raw.get('language') or '')
+        segments = raw.get('segments') if isinstance(raw.get('segments'), list) else []
+        if not segments:
+            segments = json.loads((work / 'transcript.json').read_text())
+        text = speech_text(segments)
+        return ('' if is_filler(text) else text), str(raw.get('language') or '')
 
     return run
 
@@ -278,15 +324,29 @@ def create_app(
     runner: Callable[[str], object] | None = None,
     transcriber: Transcriber | None = None,
     on_events: Callable[[], object] | None = None,
+    jobs: Jobs | None = None,
+    ask_delay: float = ASK_DELAY_S,
 ) -> FastAPI:
     """`runner` processes a queued URL, `transcriber` turns an audio note into
     (text, lang) (default: whisper), `on_events` fires after every accepted event
-    batch (default: debounced out/kb rebuild, see feedback.rebuild_kb)."""
+    batch (default: debounced out/kb rebuild, see feedback.rebuild_kb). `jobs` runs
+    the curate/research jobs (default: CLI subprocesses, see jobs.py); an accepted
+    ask schedules research + curate after `ask_delay` seconds."""
     out_root.mkdir(parents=True, exist_ok=True)
     base_runner = runner if runner is not None else (lambda url: _process_logging(url, out_root))
     transcribe_note = transcriber if transcriber is not None else whisper_transcriber()
     events_changed = on_events if on_events is not None else debounced(lambda: rebuild_kb(out_root))
+    jobs = jobs if jobs is not None else Jobs(out_root)
+    if jobs.on_done is None:
+        jobs.on_done = lambda kind, ok: events_changed()  # research appends ask_done: refresh the vault
+    # Research the open asks, then curate (audio-first summaries) so the picks reach the manifest.
+    ask_received = debounced(lambda: jobs.submit('research', then=('curate', {})), delay=ask_delay)
     processing: set[str] = set()  # URLs currently being worked on (for live status)
+
+    def after_events(events: list[dict]) -> None:
+        events_changed()
+        if any(e.get('type') == 'ask' and e.get('text') for e in events):
+            ask_received()
 
     def transcribe_audio_note(event: dict, audio: Path) -> None:
         """Background: transcribe, then append the audio_note / ask event. A failed or
@@ -295,7 +355,12 @@ def create_app(
         try:
             text, lang = transcribe_note(audio)
             event = {**event, 'text': text, 'lang': lang}
-            if not text:
+            if is_filler(text):
+                log.warning(
+                    '%s transcription of %s is whisper filler %r; recording no speech', event['type'], audio, text
+                )
+                event.update(text='', error='no speech')
+            elif not text:
                 log.warning('%s transcription of %s is empty', event['type'], audio)
                 event['error'] = 'empty transcript'
         except Exception as exc:
@@ -303,7 +368,7 @@ def create_app(
             event = {**event, 'text': '', 'lang': '', 'error': str(exc)}
         append_events(out_root, [event])
         release_audio_note(out_root, event['id'])
-        events_changed()
+        after_events([event])
 
     def run(url: str) -> None:
         processing.add(url)
@@ -352,8 +417,19 @@ def create_app(
                 raise HTTPException(status_code=422, detail=error)
         accepted = append_events(out_root, events)
         if events:
-            events_changed()
+            after_events(events)
         return {'accepted': accepted}
+
+    @app.get('/api/jobs')
+    def get_jobs() -> dict:
+        return jobs.status()
+
+    @app.post('/api/jobs/{kind}', status_code=202)
+    def post_job(kind: str, req: JobRequest | None = None) -> dict:
+        if kind not in JOB_KINDS:
+            raise HTTPException(status_code=404, detail=f'unknown job kind; one of {", ".join(JOB_KINDS)}')
+        opts = {k: v for k, v in (req.model_dump() if req else {}).items() if v is not None}
+        return jobs.submit(kind, opts)
 
     @app.get('/api/feedback/events')
     def get_events(video: str | None = None) -> list[dict]:
@@ -439,6 +515,8 @@ def main() -> None:
     parser.add_argument('--out', type=Path, default=Path('out'), help='output root (default: ./out)')
     parser.add_argument('--whisper-model', default='large-v3-turbo', help='whisper model (default: large-v3-turbo)')
     parser.add_argument('--whisper-device', default='cuda', help='auto|cpu|cuda (default: cuda)')
+    parser.add_argument('--curate-at', default=None, help='run the curate job daily at HH:MM local (default: off)')
+    parser.add_argument('--curate-every', type=float, default=None, help='run the curate job every N hours (off)')
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -448,7 +526,11 @@ def main() -> None:
     def runner(url: str) -> None:
         _process_logging(url, args.out, whisper_model=args.whisper_model, whisper_device=args.whisper_device)
 
-    app = create_app(args.out, runner=runner, transcriber=whisper_transcriber(args.whisper_model, args.whisper_device))
+    jobs = Jobs(args.out)
+    schedule(jobs, args.curate_at, args.curate_every)
+    app = create_app(
+        args.out, runner=runner, transcriber=whisper_transcriber(args.whisper_model, args.whisper_device), jobs=jobs
+    )
     uvicorn.run(app, host=args.host, port=args.port)
 
 

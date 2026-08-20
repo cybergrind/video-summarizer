@@ -38,7 +38,10 @@ data class ManifestItem(
     @SerialName("assess_tags") private val assessTagsRaw: List<String>? = null,
     @SerialName("overlaps") private val overlapsRaw: List<String>? = null,
     @SerialName("links") private val linksRaw: List<String>? = null,
+    /** ad-like spans (sponsor, selfpromo, ...), sorted and non-overlapping; absent / null = none (old servers). */
+    @SerialName("segments") private val segmentsRaw: List<Segment>? = null,
 ) {
+    val segments: List<Segment> get() = segmentsRaw.orEmpty()
     /** ranker reason tags (e.g. `ask:rust`, `fresh`); absent / null = none. */
     val reasonTags: List<String> get() = reasonTagsRaw.orEmpty()
     /** curator assessment tags (e.g. `overlap`, `second-hand`). */
