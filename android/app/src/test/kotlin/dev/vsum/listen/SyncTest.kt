@@ -1,7 +1,9 @@
 package dev.vsum.listen
 
 import dev.vsum.listen.data.Item
+import dev.vsum.listen.model.AudioUpload
 import dev.vsum.listen.model.Event
+import dev.vsum.listen.model.RemoteEvent
 import dev.vsum.listen.model.Events
 import dev.vsum.listen.sync.ServerApi
 import dev.vsum.listen.sync.SyncStore
@@ -32,12 +34,19 @@ class InMemoryStore : SyncStore {
     override suspend fun markSynced(ids: Collection<String>) {
         ids.forEach { id -> events[id]?.let { events[id] = it.copy(synced = true) } }
     }
-    override suspend fun acceptedRetired() =
-        events.values.filter { it.synced && (it.type == "finished" || it.type == "skip") }.map { it.video }.toSet()
+    override suspend fun retirementEvents() = events.values.filter { it.type in setOf("finished", "skip", "dispute") }
+    override suspend fun asks() = events.values.filter { it.type == "ask" }
     override suspend fun items() = items.values.toList()
     override suspend fun upsert(items: List<Item>) = items.forEach { this.items[it.id] = it }
     override suspend fun delete(ids: Collection<String>) = ids.forEach { items.remove(it) }
     override suspend fun addEvent(event: Event) { events[event.id] = event }
+    val uploads = linkedMapOf<String, AudioUpload>()
+    val remote = linkedMapOf<String, RemoteEvent>()
+    override suspend fun pendingUploads() = uploads.values.filter { it.state == "pending" }
+    override suspend fun saveUpload(upload: AudioUpload) { uploads[upload.id] = upload }
+    override suspend fun uploads() = uploads.values.toList()
+    override suspend fun remoteEvents() = remote.values.toList()
+    override suspend fun saveRemoteEvents(events: List<RemoteEvent>) = events.forEach { remote[it.id] = it }
 }
 
 class SyncTest {
@@ -332,5 +341,58 @@ class SyncTest {
         assertTrue(store.items["a"]!!.skipped)
         assertEquals(7.0, store.items["a"]!!.positionS, 1e-9)
         assertEquals(listOf("b", "a"), dev.vsum.listen.logic.queueOrder(store.items.values.toList()).map { it.id })
+    }
+
+    @Test
+    fun disputeAfterAcceptedSkipPreventsPrune() = runBlocking {
+        manifestJson = manifest("a")
+        syncer().sync()
+        store.addEvent(Events.skip("a", "pixel", "2026-08-21T10:00:00Z"))
+        syncer().sync()                                             // skip accepted; a was pruned...
+        assertNull(store.items["a"])
+        // ...but the server re-serves it after a dispute on another client, or: the user disputes right away
+        manifestJson = manifest("a")
+        store.addEvent(Events.dispute("a", "pixel", "skip", ts = "2026-08-21T11:00:00Z"))
+        val r = syncer().sync()
+        assertTrue(r.errors.toString(), r.ok)
+        assertEquals(0, r.pruned)
+        assertTrue(File(store.items["a"]!!.audioPath!!).exists())
+        syncer().sync()                                             // dispute now synced: still not pruned
+        assertEquals("a", store.items["a"]!!.id)
+        // a later skip retires it again
+        store.addEvent(Events.skip("a", "pixel", "2026-08-21T12:00:00Z"))
+        val r2 = syncer().sync()
+        assertEquals(1, r2.pruned)
+        assertNull(store.items["a"])
+    }
+
+    @Test
+    fun skipThenDisputeInOneSyncKeepsTheItem() = runBlocking {
+        manifestJson = manifest("a")
+        syncer().sync()
+        store.addEvent(Events.skip("a", "pixel", "2026-08-21T10:00:00Z"))
+        store.addEvent(Events.dispute("a", "pixel", "skip", ts = "2026-08-21T10:00:01Z"))
+        val r = syncer().sync()
+        assertTrue(store.events.values.filter { it.type != "downloaded" }.all { it.synced })
+        assertEquals(0, r.pruned)
+        assertTrue(File(store.items["a"]!!.audioPath!!).exists())
+    }
+
+    @Test
+    fun mergeCarriesExplainabilityFieldsAndToleratesTheirAbsence() = runBlocking {
+        val withFields = manifest("a").replace("\"notes\":[]", "\"notes\":[],\"reason_tags\":[\"ask:rust\",\"fresh\"],\"assess_tags\":[\"overlap\"],\"overlaps\":[\"[[videos/b]]\"],\"links\":[\"asks/2026-08-20-rust\"]")
+        val merged = mergeManifest(emptyList(), parseManifest(withFields)).single()
+        assertEquals(listOf("ask:rust", "fresh"), dev.vsum.listen.logic.listFrom(merged.reasonTags))
+        assertEquals(listOf("overlap"), dev.vsum.listen.logic.listFrom(merged.assessTags))
+        assertEquals(listOf("[[videos/b]]"), dev.vsum.listen.logic.listFrom(merged.overlaps))
+        assertEquals(listOf("asks/2026-08-20-rust"), dev.vsum.listen.logic.listFrom(merged.links))
+        // sync persists them and a later manifest without the fields (old server) clears rather than crashes
+        manifestJson = withFields
+        syncer().sync()
+        assertEquals(listOf("ask:rust", "fresh"), dev.vsum.listen.logic.listFrom(store.items["a"]!!.reasonTags))
+        manifestJson = manifest("a")
+        syncer().sync()
+        assertEquals(emptyList<String>(), dev.vsum.listen.logic.listFrom(store.items["a"]!!.reasonTags))
+        assertTrue(File(store.items["a"]!!.audioPath!!).exists())
     }
 }

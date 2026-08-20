@@ -80,3 +80,29 @@ def test_summarize_strips_chatty_preamble(tmp_path: Path):
     saved = out.read_text()
     assert saved.lower().startswith('<!doctype html')
     assert saved.lower().endswith('</html>')
+
+
+def test_pipeline_extracts_claims_after_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from video_summarizer import pipeline
+
+    run_dir = tmp_path / 'vid'
+    run_dir.mkdir()
+    calls: list[str] = []
+    monkeypatch.setattr(pipeline, 'download_audio', lambda url, root, **kw: run_dir / 'audio.mp3')
+    monkeypatch.setattr(pipeline, 'transcribe', lambda audio, rd, **kw: _transcript(rd))
+    monkeypatch.setattr(pipeline, 'summarize', lambda t, rd, **kw: calls.append('summary') or rd / 'summary.html')
+    monkeypatch.setattr(pipeline, 'extract_claims_safe', lambda rd, **kw: calls.append('claims') or None)
+    out = pipeline.process('http://x', tmp_path)
+    assert out == run_dir / 'summary.html'
+    assert calls == ['summary', 'claims']
+
+
+def test_pipeline_skips_claims_when_transcript_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from video_summarizer import pipeline
+
+    run_dir = tmp_path / 'vid'
+    run_dir.mkdir()
+    monkeypatch.setattr(pipeline, 'download_audio', lambda url, root, **kw: run_dir / 'audio.mp3')
+    monkeypatch.setattr(pipeline, 'transcribe', lambda audio, rd, **kw: _transcript(rd))
+    monkeypatch.setattr(pipeline, 'extract_claims_safe', lambda rd, **kw: pytest.fail('must not run'))
+    assert pipeline.process('http://x', tmp_path, transcript_only=True) == run_dir / 'transcript.txt'

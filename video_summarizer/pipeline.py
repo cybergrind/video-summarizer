@@ -3,6 +3,7 @@
 import logging
 from pathlib import Path
 
+from video_summarizer.claims import extract_claims_safe
 from video_summarizer.download import DEFAULT_COOKIES_FROM_BROWSER, download_audio
 from video_summarizer.summarize import DEFAULT_AGENT_CMD, DEFAULT_AGENT_TIMEOUT, summarize
 from video_summarizer.transcribe import DEFAULT_WHISPER_CMD, transcribe
@@ -36,5 +37,7 @@ def process(
         log.info('Pipeline done (transcript only): %s', transcript)
         return transcript
     summary = summarize(transcript, run_dir, agent_cmd=agent_cmd, force=force, timeout=agent_timeout)
+    # Side product for the knowledge base; never fails the run.
+    extract_claims_safe(run_dir, agent_cmd=agent_cmd, force=force)
     log.info('Pipeline done: %s', summary)
     return summary

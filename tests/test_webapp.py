@@ -5,7 +5,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from video_summarizer.webapp import _resolve_run_dir, create_app
+from video_summarizer.webapp import _resolve_run_dir, create_app, list_manifest
 
 
 def _make_summary(out_root: Path, video_id: str, title: str) -> Path:
@@ -266,8 +266,8 @@ def test_manifest_excludes_finished_and_skipped(out_root: Path):
     _make_agent_item(out_root, 'r1', 'keep-z')
     client = TestClient(create_app(out_root))
     events = [
-        {'id': 'e1', 'ts': 't', 'video': 'fin', 'device': 'pixel', 'type': 'finished'},
-        {'id': 'e2', 'ts': 't', 'video': 'skp', 'device': 'pixel', 'type': 'skip'},
+        {'id': 'e1', 'ts': '2026-08-20T10:00:00Z', 'video': 'fin', 'device': 'pixel', 'type': 'finished'},
+        {'id': 'e2', 'ts': '2026-08-20T10:00:00Z', 'video': 'skp', 'device': 'pixel', 'type': 'skip'},
     ]
     assert client.post('/api/feedback/events', json=events).status_code == 200
 
@@ -297,7 +297,7 @@ def test_manifest_position_from_latest_progress(out_root: Path):
 
 def test_events_dedupe_and_persist(out_root: Path):
     client = TestClient(create_app(out_root))
-    ev = {'id': 'e1', 'ts': 't', 'video': 'v', 'device': 'pixel', 'type': 'downloaded'}
+    ev = {'id': 'e1', 'ts': '2026-08-20T10:00:00Z', 'video': 'v', 'device': 'pixel', 'type': 'downloaded'}
 
     first = client.post('/api/feedback/events', json=[ev])
     second = client.post('/api/feedback/events', json=[ev])
@@ -310,7 +310,7 @@ def test_events_dedupe_and_persist(out_root: Path):
 
 
 def test_events_invalid_type_422(client: TestClient):
-    ev = {'id': 'e1', 'ts': 't', 'video': 'v', 'device': 'pixel', 'type': 'bogus'}
+    ev = {'id': 'e1', 'ts': '2026-08-20T10:00:00Z', 'video': 'v', 'device': 'pixel', 'type': 'bogus'}
     assert client.post('/api/feedback/events', json=[ev]).status_code == 422
     assert client.post('/api/feedback/events', json={'not': 'a list'}).status_code == 422
 
@@ -430,3 +430,424 @@ def test_index_shell_ships_age_formatter_fed_by_published(client: TestClient):
     assert '// @age-start' in page
     assert '// @age-end' in page
     assert 'age(it.published, null)' in page
+
+
+# --- discovery-design §7: audio notes, events listing, rebuild hook ---
+
+
+def _audio_client(out_root: Path, transcriber=None, on_events=None) -> TestClient:
+    out_root.mkdir(parents=True, exist_ok=True)
+    return TestClient(create_app(out_root, transcriber=transcriber, on_events=on_events))
+
+
+def test_audio_upload_stores_file_and_appends_transcribed_note(out_root: Path):
+    seen: list[Path] = []
+
+    def transcriber(path: Path) -> tuple[str, str]:
+        seen.append(path)
+        return 'the io_uring part is outdated', 'en'
+
+    client = _audio_client(out_root, transcriber)
+    resp = client.post(
+        '/api/feedback/audio',
+        data={'video': 'abc', 'device': 'pixel', 'position_s': '760.5', 'ts': '2026-08-20T10:00:00Z'},
+        files={'audio': ('note.m4a', b'\x00\x00\x00\x1cftypM4A ', 'audio/mp4')},
+    )
+
+    assert resp.status_code == 202, resp.text
+    body = resp.json()
+    assert body['id']
+    assert body['audio_path'].startswith('feedback/audio/')
+    assert body['audio_path'].endswith('.m4a')
+    stored = out_root / body['audio_path']
+    assert stored.read_bytes() == b'\x00\x00\x00\x1cftypM4A '
+    assert seen == [stored]
+    events = client.get('/api/feedback/events', params={'video': 'abc'}).json()
+    assert len(events) == 1
+    ev = events[0]
+    assert ev['id'] == body['id']
+    assert ev['type'] == 'audio_note'
+    assert ev['text'] == 'the io_uring part is outdated'
+    assert ev['lang'] == 'en'
+    assert ev['position_s'] == 760.5
+    assert ev['audio_path'] == body['audio_path']
+    assert ev['ts'] == '2026-08-20T10:00:00Z'
+    assert ev['device'] == 'pixel'
+
+
+def test_audio_upload_uses_client_id_and_is_idempotent(out_root: Path):
+    client = _audio_client(out_root, lambda p: ('x', 'ru'))
+    for _ in range(2):
+        resp = client.post(
+            '/api/feedback/audio',
+            data={'video': 'abc', 'device': 'pixel', 'position_s': '1', 'id': 'client-uuid'},
+            files={'audio': ('n.ogg', b'OggS', 'audio/ogg')},
+        )
+        assert resp.status_code == 202
+        assert resp.json()['id'] == 'client-uuid'
+    assert len(client.get('/api/feedback/events').json()) == 1
+
+
+def test_audio_upload_rejects_other_content_and_oversize(out_root: Path):
+    client = _audio_client(out_root, lambda p: ('x', 'en'))
+    data = {'video': 'abc', 'device': 'pixel', 'position_s': '1'}
+    bad = client.post('/api/feedback/audio', data=data, files={'audio': ('x.txt', b'hello', 'text/plain')})
+    assert bad.status_code == 415
+    big = client.post(
+        '/api/feedback/audio', data=data, files={'audio': ('x.wav', b'0' * (25 * 1024 * 1024 + 1), 'audio/wav')}
+    )
+    assert big.status_code == 413
+    assert not (out_root / 'feedback' / 'audio').exists()  # nothing stored for rejected uploads
+    assert client.get('/api/feedback/events').json() == []
+
+
+def test_audio_upload_transcriber_failure_still_records_event(out_root: Path):
+    def boom(path: Path) -> tuple[str, str]:
+        raise RuntimeError('whisper exploded')
+
+    client = _audio_client(out_root, boom)
+    resp = client.post(
+        '/api/feedback/audio',
+        data={'video': 'abc', 'device': 'pixel', 'position_s': '1'},
+        files={'audio': ('n.wav', b'RIFF', 'audio/wav')},
+    )
+    assert resp.status_code == 202
+    (ev,) = client.get('/api/feedback/events').json()
+    assert ev['type'] == 'audio_note'
+    assert ev['text'] == ''
+    assert 'whisper exploded' in ev['error']
+
+
+def test_audio_ask_without_video_appends_ask_event(out_root: Path):
+    client = _audio_client(out_root, lambda p: ('anything new on io_uring?', 'en'))
+    resp = client.post(
+        '/api/feedback/audio',
+        data={'kind': 'ask', 'device': 'pixel', 'ts': '2026-08-20T10:00:00Z', 'id': 'ask-1'},
+        files={'audio': ('ask.m4a', b'\x00\x00\x00\x1cftypM4A ', 'audio/mp4')},
+    )
+    assert resp.status_code == 202, resp.text
+    assert resp.json() == {'id': 'ask-1', 'status': 'accepted', 'audio_path': resp.json()['audio_path']}
+    (ev,) = client.get('/api/feedback/events').json()
+    assert ev['type'] == 'ask'
+    assert ev['id'] == 'ask-1'
+    assert ev['video'] is None
+    assert ev['text'] == 'anything new on io_uring?'
+    assert ev['lang'] == 'en'
+    assert ev['audio_path'] == resp.json()['audio_path']
+    assert ev['device'] == 'pixel'
+    assert ev['ts'] == '2026-08-20T10:00:00Z'
+    assert 'position_s' not in ev
+    assert 'error' not in ev
+    assert (out_root / ev['audio_path']).read_bytes() == b'\x00\x00\x00\x1cftypM4A '
+
+
+def test_audio_ask_with_video_is_tied_to_it(out_root: Path):
+    client = _audio_client(out_root, lambda p: ('more like this one', 'ru'))
+    resp = client.post(
+        '/api/feedback/audio',
+        data={'kind': 'ask', 'video': 'abc', 'device': 'pixel'},
+        files={'audio': ('ask.ogg', b'OggS', 'audio/ogg')},
+    )
+    assert resp.status_code == 202
+    (ev,) = client.get('/api/feedback/events', params={'video': 'abc'}).json()
+    assert ev['type'] == 'ask'
+    assert ev['video'] == 'abc'
+    assert ev['text'] == 'more like this one'
+    # an empty `video` means "not tied to an item", like a missing one
+    resp = client.post(
+        '/api/feedback/audio',
+        data={'kind': 'ask', 'video': '', 'device': 'pixel', 'id': 'ask-2'},
+        files={'audio': ('ask.ogg', b'OggS', 'audio/ogg')},
+    )
+    assert resp.status_code == 202
+    assert [e['video'] for e in client.get('/api/feedback/events').json()] == ['abc', None]
+
+
+def test_audio_default_kind_is_note_and_invalid_kind_422(out_root: Path):
+    client = _audio_client(out_root, lambda p: ('x', 'en'))
+    ok = client.post(
+        '/api/feedback/audio',
+        data={'video': 'abc', 'device': 'pixel', 'position_s': '1'},
+        files={'audio': ('n.wav', b'RIFF', 'audio/wav')},
+    )
+    assert ok.status_code == 202
+    (ev,) = client.get('/api/feedback/events').json()
+    assert ev['type'] == 'audio_note'
+    assert ev['position_s'] == 1
+    bad = client.post(
+        '/api/feedback/audio',
+        data={'kind': 'question', 'device': 'pixel'},
+        files={'audio': ('n.wav', b'RIFF', 'audio/wav')},
+    )
+    assert bad.status_code == 422
+    # kind=note still needs video + position_s
+    missing = client.post(
+        '/api/feedback/audio',
+        data={'kind': 'note', 'device': 'pixel'},
+        files={'audio': ('n.wav', b'RIFF', 'audio/wav')},
+    )
+    assert missing.status_code == 422
+    assert len(list((out_root / 'feedback' / 'audio').glob('*.wav'))) == 1
+
+
+def test_audio_ask_empty_transcript_keeps_event_with_error(out_root: Path):
+    client = _audio_client(out_root, lambda p: ('', ''))
+    resp = client.post(
+        '/api/feedback/audio',
+        data={'kind': 'ask', 'device': 'pixel'},
+        files={'audio': ('n.wav', b'RIFF', 'audio/wav')},
+    )
+    assert resp.status_code == 202
+    (ev,) = client.get('/api/feedback/events').json()
+    assert ev['type'] == 'ask'
+    assert ev['text'] == ''
+    assert ev['error'] == 'empty transcript'
+    assert ev['audio_path'] == resp.json()['audio_path']
+
+
+def test_audio_ask_retry_is_idempotent(out_root: Path):
+    calls: list[Path] = []
+
+    def transcriber(p: Path) -> tuple[str, str]:
+        calls.append(p)
+        return 'same ask', 'en'
+
+    client = _audio_client(out_root, transcriber)
+    first = client.post(
+        '/api/feedback/audio',
+        data={'kind': 'ask', 'device': 'pixel', 'id': 'ask-9'},
+        files={'audio': ('n.ogg', b'OggS', 'audio/ogg')},
+    )
+    retry = client.post(
+        '/api/feedback/audio',
+        data={'kind': 'ask', 'device': 'pixel', 'id': 'ask-9'},
+        files={'audio': ('n.ogg', b'OggS', 'audio/ogg')},
+    )
+    assert first.json() == {'id': 'ask-9', 'status': 'accepted', 'audio_path': first.json()['audio_path']}
+    assert retry.json() == {'id': 'ask-9', 'status': 'known', 'audio_path': first.json()['audio_path']}
+    assert len(calls) == 1
+    assert [e['type'] for e in client.get('/api/feedback/events').json()] == ['ask']
+    assert not list((out_root / 'feedback' / 'audio' / 'pending').glob('*.json'))
+
+
+def test_events_endpoint_filters_by_video(out_root: Path):
+    client = _audio_client(out_root)
+    batch = [
+        {'id': 'e1', 'ts': '2026-08-20T10:00:01Z', 'video': 'a', 'device': 'pixel', 'type': 'tag', 'tag': 'clickbait'},
+        {
+            'id': 'e2',
+            'ts': '2026-08-20T10:00:02Z',
+            'video': 'b',
+            'device': 'pixel',
+            'type': 'dispute',
+            'verdict': 'skip',
+        },
+        {'id': 'e3', 'ts': '2026-08-20T10:00:03Z', 'device': 'pixel', 'type': 'ask', 'text': 'more rust'},
+    ]
+    assert client.post('/api/feedback/events', json=batch).status_code == 200
+    assert [e['id'] for e in client.get('/api/feedback/events').json()] == ['e1', 'e2', 'e3']
+    assert [e['id'] for e in client.get('/api/feedback/events', params={'video': 'a'}).json()] == ['e1']
+    assert client.get('/api/feedback/events', params={'video': 'zzz'}).json() == []
+
+
+def test_events_trigger_rebuild_hook_once_per_batch(out_root: Path):
+    calls: list[int] = []
+    client = _audio_client(out_root, lambda p: ('x', 'en'), on_events=lambda: calls.append(1))
+    batch = [
+        {
+            'id': f'e{i}',
+            'ts': '2026-08-20T10:00:00Z',
+            'video': 'a',
+            'device': 'pixel',
+            'type': 'tag',
+            'tag': 'too-basic',
+        }
+        for i in range(3)
+    ]
+    client.post('/api/feedback/events', json=batch)
+    assert calls == [1]
+    client.post(
+        '/api/feedback/audio',
+        data={'video': 'abc', 'device': 'pixel', 'position_s': '1'},
+        files={'audio': ('n.wav', b'RIFF', 'audio/wav')},
+    )
+    assert calls == [1, 1]
+
+
+def test_dispute_restores_item_to_manifest(out_root: Path):
+    _make_agent_item(out_root, 'r1', 'abc-x')
+    client = _audio_client(out_root)
+    skip = {'id': 'e1', 'ts': '2026-08-20T10:00:00Z', 'video': 'abc', 'device': 'pixel', 'type': 'skip'}
+    client.post('/api/feedback/events', json=[skip])
+    assert client.get('/api/manifest').json() == []
+    dispute = {**skip, 'id': 'e2', 'ts': '2026-08-20T11:00:00Z', 'type': 'dispute', 'verdict': 'skip'}
+    client.post('/api/feedback/events', json=[dispute])
+    assert [i['id'] for i in client.get('/api/manifest').json()] == ['abc']
+
+
+def test_old_android_payloads_still_accepted(out_root: Path):
+    """The shipped app sends every optional field as null; nothing new may be required."""
+    client = _audio_client(out_root)
+    old = [
+        {
+            'id': 'o1',
+            'ts': '2026-08-20T10:00:00Z',
+            'video': 'v',
+            'device': 'pixel',
+            'type': 'progress',
+            'pos_s': 3.0,
+            'value': None,
+            'text': None,
+        },
+        {
+            'id': 'o2',
+            'ts': '2026-08-20T10:00:00Z',
+            'video': 'v',
+            'device': 'pixel',
+            'type': 'note',
+            'pos_s': None,
+            'value': None,
+            'text': 'hi',
+        },
+        {
+            'id': 'o3',
+            'ts': '2026-08-20T10:00:00Z',
+            'video': 'v',
+            'device': 'pixel',
+            'type': 'rating',
+            'pos_s': None,
+            'value': 8,
+            'text': None,
+        },
+    ]
+    assert client.post('/api/feedback/events', json=old).status_code == 200
+
+
+def test_manifest_and_nav_expose_reason_tags_topic_explore(out_root: Path):
+    from video_summarizer.nav import build_nav
+
+    run_dir = out_root / 'agents' / '2026-08-20-aaaa' / 'vid1-slug'
+    run_dir.mkdir(parents=True)
+    (run_dir / 'meta.json').write_text('{"id": "vid1", "title": "T", "url": "u"}')
+    (run_dir / 'audio.mp3').write_bytes(b'x')
+    (run_dir / 'curator.json').write_text(
+        json.dumps(
+            {
+                'priority': 2,
+                'topic': 'rust-async',
+                'reason_tags': ['matches-profile', 'explore'],
+                'explore': True,
+                'links': ['videos/zz'],
+                'assessed': {
+                    'verdict': 'keep',
+                    'priority': 2,
+                    'reason_tags': ['second-hand'],
+                    'overlaps': ['videos/zz'],
+                },
+            }
+        )
+    )
+    item = list_manifest(out_root)[0]
+    assert item['topic'] == 'rust-async'
+    assert item['reason_tags'] == ['matches-profile', 'explore']
+    assert item['explore'] is True
+    assert item['assess_tags'] == ['second-hand']
+    assert item['overlaps'] == ['videos/zz']
+    assert item['links'] == ['videos/zz']
+    nav_item = build_nav(out_root, set(), lambda d: 'T')['runs'][0]['items'][0]
+    assert nav_item['reason_tags'] == ['matches-profile', 'explore']
+    assert nav_item['links'] == ['videos/zz']
+    assert nav_item['explore'] is True
+    assert nav_item['topic'] == 'rust-async'
+    # defaults stay additive/backward compatible
+    (run_dir / 'curator.json').write_text('{"priority": 2}')
+    item = list_manifest(out_root)[0]
+    assert item['reason_tags'] == []
+    assert item['links'] == []
+    assert build_nav(out_root, set(), lambda d: 'T')['runs'][0]['items'][0]['links'] == []
+    assert item['explore'] is False
+    assert item['assess_tags'] == []
+    assert item['overlaps'] == []
+
+
+def test_audio_retry_while_transcribing_returns_same_id_and_transcribes_once(out_root: Path):
+    import threading
+
+    gate = threading.Event()
+    calls: list[Path] = []
+
+    def slow(path: Path) -> tuple[str, str]:
+        calls.append(path)
+        gate.wait(5)
+        return 'done', 'en'
+
+    client = _audio_client(out_root, slow)
+    post = lambda: client.post(  # noqa: E731
+        '/api/feedback/audio',
+        data={'video': 'abc', 'device': 'pixel', 'position_s': '1', 'id': 'client-uuid'},
+        files={'audio': ('n.ogg', b'OggS', 'audio/ogg')},
+    )
+    results: list = []
+    first = threading.Thread(target=lambda: results.append(post()))
+    first.start()
+    while not calls:  # the first upload is now inside the transcriber
+        threading.Event().wait(0.01)
+    retry = post()
+    assert retry.status_code == 202
+    assert retry.json()['id'] == 'client-uuid'
+    assert retry.json()['status'] == 'pending'
+    gate.set()
+    first.join(5)
+    assert results[0].json()['audio_path'] == retry.json()['audio_path']
+    assert len(calls) == 1
+    assert len(list((out_root / 'feedback' / 'audio').glob('*.ogg'))) == 1
+    events = client.get('/api/feedback/events').json()
+    assert [e['id'] for e in events] == ['client-uuid']
+    assert events[0]['text'] == 'done'
+    assert not list((out_root / 'feedback' / 'audio' / 'pending').glob('*.json'))  # receipt released
+    # a retry after completion is still 'known'
+    assert post().json()['status'] == 'known'
+
+
+def test_delete_and_retry_never_touch_reserved_dirs(out_root: Path):
+    client = _audio_client(out_root)
+    ev = {'id': 'e1', 'ts': '2026-08-20T10:00:00Z', 'video': 'v', 'device': 'pixel', 'type': 'downloaded'}
+    assert client.post('/api/feedback/events', json=[ev]).status_code == 200
+    (out_root / 'kb').mkdir()
+    (out_root / 'kb' / 'rules.md').write_text('- never channel: x\n')
+    (out_root / 'agents' / 'r1').mkdir(parents=True)
+    (out_root / 'eval').mkdir()
+    (out_root / 'plain').mkdir()  # a directory that was never a video (no meta.json / summary.html)
+    for name in ('feedback', 'kb', 'agents', 'eval', 'plain'):
+        assert client.delete(f'/api/videos/{name}').status_code == 404, name
+        assert client.post(f'/api/videos/{name}/retry').status_code == 404, name
+    assert (out_root / 'feedback' / 'events.jsonl').is_file()
+    assert len(client.get('/api/feedback/events').json()) == 1
+    assert (out_root / 'kb' / 'rules.md').is_file()
+    assert (out_root / 'agents' / 'r1').is_dir()
+    assert (out_root / 'plain').is_dir()
+
+
+def test_audio_upload_rejects_non_finite_position(out_root: Path):
+    client = _audio_client(out_root, lambda p: ('x', 'en'))
+    for bad in ('nan', 'inf', '-inf'):
+        resp = client.post(
+            '/api/feedback/audio',
+            data={'video': 'abc', 'device': 'pixel', 'position_s': bad},
+            files={'audio': ('n.wav', b'RIFF', 'audio/wav')},
+        )
+        assert resp.status_code == 422, bad
+    assert not (out_root / 'feedback' / 'audio').exists()
+
+
+def test_manifest_survives_truncated_events_line(out_root: Path):
+    _make_agent_item(out_root, 'r1', 'abc-x')
+    client = _audio_client(out_root)
+    ev = {'id': 'e1', 'ts': '2026-08-20T10:00:00Z', 'video': 'abc', 'device': 'pixel', 'type': 'progress', 'pos_s': 7}
+    client.post('/api/feedback/events', json=[ev])
+    with (out_root / 'feedback' / 'events.jsonl').open('a') as fh:
+        fh.write('{"id": "e2", "ts": "2026-08-2')  # killed mid-append
+    items = client.get('/api/manifest').json()
+    assert [i['id'] for i in items] == ['abc']
+    assert items[0]['position_s'] == 7
+    assert [e['id'] for e in client.get('/api/feedback/events').json()] == ['e1']

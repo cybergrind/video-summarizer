@@ -41,4 +41,13 @@ data class Item(
     val rankerPriority: Int? = null,
     val reason: String? = null,
     val assessReason: String? = null,
+    /** tags the user switched on (comma separated, subset of [dev.vsum.listen.model.TAGS]); each switch-on queued a `tag` event. */
+    val tags: String = "",
+    /** the user disagreed with the verdict (dispute event queued); the caption shows it and the row is playable again. */
+    val disputed: Boolean = false,
+    /** JSON arrays of strings (see [dev.vsum.listen.logic.listFrom]); v6 explainability from the manifest. */
+    val reasonTags: String = "[]",
+    val assessTags: String = "[]",
+    val overlaps: String = "[]",
+    val links: String = "[]",
 )

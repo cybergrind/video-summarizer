@@ -28,6 +28,11 @@ class Settings(context: Context) {
     fun addListener(l: android.content.SharedPreferences.OnSharedPreferenceChangeListener) = prefs.registerOnSharedPreferenceChangeListener(l)
     fun removeListener(l: android.content.SharedPreferences.OnSharedPreferenceChangeListener) = prefs.unregisterOnSharedPreferenceChangeListener(l)
 
+    /** queue sort control, see [dev.vsum.listen.logic.QueueSort.key]. */
+    var queueSort: String?
+        get() = prefs.getString("queue_sort", null)
+        set(v) = prefs.edit().putString("queue_sort", v).apply()
+
     var lastSync: String?
         get() = prefs.getString("last_sync", null)
         set(v) = prefs.edit().putString("last_sync", v).apply()

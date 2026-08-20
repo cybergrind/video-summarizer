@@ -1,9 +1,15 @@
 package dev.vsum.listen.sync
 
 import dev.vsum.listen.data.Item
+import dev.vsum.listen.logic.afterUpload
+import dev.vsum.listen.logic.hasOpenAsk
+import dev.vsum.listen.logic.listJson
+import dev.vsum.listen.logic.retiredIds
+import dev.vsum.listen.logic.UploadOutcome
 import dev.vsum.listen.logic.pruneCandidates
 import dev.vsum.listen.logic.queueOrder
 import dev.vsum.listen.model.Events
+import dev.vsum.listen.model.UploadState
 import dev.vsum.listen.model.ManifestItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -11,6 +17,7 @@ import java.io.File
 
 data class SyncResult(
     val pushed: Int = 0,
+    val uploaded: Int = 0,
     val manifest: Int = 0,
     val downloaded: Int = 0,
     val pruned: Int = 0,
@@ -45,12 +52,15 @@ fun mergeManifest(local: List<Item>, manifest: List<ManifestItem>): List<Item> {
             },
             summarized = m.summarized, verdict = m.verdict, rankerPriority = m.rankerPriority,
             reason = m.reason, assessReason = m.assessReason,
+            tags = old?.tags ?: "", disputed = old?.disputed ?: false,
+            reasonTags = listJson(m.reasonTags), assessTags = listJson(m.assessTags), overlaps = listJson(m.overlaps), links = listJson(m.links),
         )
     }
 }
 
 /**
  * The SYNC table of the plan: (0) queue one progress event per changed item, (1) POST outbox,
+ * (1b) POST pending voice notes (multipart, idempotent by id) and (1c) read back transcripts / ask statuses,
  * (2) GET manifest, (3) download missing files with Range resume, (4) prune accepted finished/skip.
  * Every step is independent; a failure is recorded and state is kept.
  */
@@ -83,12 +93,42 @@ class Syncer(
             }
         }
 
+        // 1b. voice notes: each pending upload once per sync; the state machine decides retry vs. give up
+        var uploaded = 0
+        val pendingUploads = store.pendingUploads()
+        if (pendingUploads.isNotEmpty()) onStep("Uploading ${pendingUploads.size} voice notes")
+        for (up in pendingUploads) {
+            val file = File(up.localPath)
+            // a recording that vanished from disk can never be sent: treat it like a permanent refusal
+            val outcome = if (file.exists()) api.postAudio(up, file) else UploadOutcome.Refused(400, "recording missing")
+            val next = afterUpload(up, outcome)
+            store.saveUpload(next)
+            when (next.state) {
+                UploadState.UPLOADED -> { uploaded++; file.delete() }
+                UploadState.REJECTED -> { errors += "voice note ${up.id.take(8)}: ${next.lastError}"; file.delete() }
+                else -> errors += "voice note ${up.id.take(8)}: ${next.lastError}"
+            }
+        }
+
+        // 1c. read back what the server derived: audio_note transcripts, ask_done / ask_reopen, foreign disputes.
+        //     Always while some ask of ours is not known to be done (even one flushed a moment ago), so an ask-only
+        //     device still learns about ask_done.
+        val remoteBefore = store.remoteEvents()
+        val uploads = store.uploads()
+        if (uploads.isNotEmpty() || hasOpenAsk(store.asks(), remoteBefore, uploads) || remoteBefore.isNotEmpty() || uploaded > 0) {
+            try {
+                store.saveRemoteEvents(api.events())
+            } catch (e: Exception) {
+                errors += "events: ${e.message}"
+            }
+        }
+
         // 2. manifest (abort on failure: reads do not depend on writes, but nothing else can proceed)
         onStep("Fetching manifest")
         val manifest = try {
             api.manifest(device)
         } catch (e: Exception) {
-            return@withContext SyncResult(pushed = pushed, errors = errors + "manifest: ${e.message}")
+            return@withContext SyncResult(pushed = pushed, uploaded = uploaded, errors = errors + "manifest: ${e.message}")
         }
         val local = store.items()
         val merged = queueOrder(mergeManifest(local, manifest))
@@ -137,14 +177,14 @@ class Syncer(
             if (row != item) store.upsert(listOf(row))
         }
 
-        // 4. prune: only items whose finished/skip event the server accepted
+        // 4. prune: only items whose latest finished/skip/dispute event (by ts) is an accepted finished/skip
         onStep("Cleaning up")
-        val prune = pruneCandidates(store.items(), store.acceptedRetired())
+        val prune = pruneCandidates(store.items(), retiredIds(store.retirementEvents(), store.remoteEvents()))
         prune.forEach { item ->
             listOfNotNull(item.audioPath, item.transcriptPath, item.summaryPath).forEach { File(it).delete() }
         }
         store.delete(prune.map { it.id })
 
-        SyncResult(pushed, manifest.size, downloaded, prune.size, errors)
+        SyncResult(pushed, uploaded, manifest.size, downloaded, prune.size, errors)
     }
 }

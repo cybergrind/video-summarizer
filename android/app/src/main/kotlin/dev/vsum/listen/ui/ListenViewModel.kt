@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.ComponentName
 import android.content.SharedPreferences
 import android.util.Log
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -15,11 +16,25 @@ import com.google.common.util.concurrent.MoreExecutors
 import dev.vsum.listen.ListenApp
 import dev.vsum.listen.data.Item
 import dev.vsum.listen.data.RoomSyncStore
+import dev.vsum.listen.logic.applyDispute
 import dev.vsum.listen.logic.applySkip
+import dev.vsum.listen.logic.applyTag
+import dev.vsum.listen.logic.MicAction
+import dev.vsum.listen.logic.MicState
+import dev.vsum.listen.logic.QueueSort
+import dev.vsum.listen.logic.micState
+import dev.vsum.listen.logic.onMicPress
+import dev.vsum.listen.logic.RatingDebouncer
+import dev.vsum.listen.logic.RecordingPlaybackPolicy
+import androidx.media3.common.Player
+import dev.vsum.listen.logic.awaitingTranscript
 import dev.vsum.listen.logic.playlistFor
 import dev.vsum.listen.logic.queueOrder
 import dev.vsum.listen.logic.resumeCandidate
 import dev.vsum.listen.logic.upcoming
+import dev.vsum.listen.model.AudioUpload
+import dev.vsum.listen.model.UploadKind
+import dev.vsum.listen.model.Event
 import dev.vsum.listen.model.Events
 import dev.vsum.listen.player.NowPlaying
 import dev.vsum.listen.player.PlaybackService
@@ -27,10 +42,15 @@ import dev.vsum.listen.player.toMediaItem
 import dev.vsum.listen.sync.ServerApi
 import dev.vsum.listen.sync.SyncResult
 import dev.vsum.listen.sync.Syncer
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -40,6 +60,7 @@ sealed interface Screen {
     data class Player(val id: String) : Screen
     data class Summary(val id: String) : Screen
     data object Settings : Screen
+    data object Asks : Screen
 }
 
 class ListenViewModel(app: Application) : AndroidViewModel(app) {
@@ -48,9 +69,20 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
     val settings = listenApp.settings
     private val store = RoomSyncStore(db)
 
-    /** Sorted by [queueOrder] (the DAO already orders the same way; sorting here keeps the rule in one place). */
-    val items = db.items().observe().map { queueOrder(it) }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    /** The queue's sort control; persisted, applied to the list, the playlist and the Continue card alike. */
+    val sort = MutableStateFlow(QueueSort.parse(settings.queueSort))
+    /** Sorted by [queueOrder] for the current [sort] (the DAO orders by the default; sorting here keeps the rule in one place). */
+    val items = db.items().observe().combine(sort) { list, s -> queueOrder(list, s) }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    /** Scroll position of the queue list, kept across screen changes and sync refreshes (rows are keyed by id). */
+    val queueListState = LazyListState()
     val pendingEvents = db.events().observePending().stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+    val pendingUploads = db.uploads().observePending().stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+    val uploads = db.uploads().observe().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val remoteEvents = db.remoteEvents().observe().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val asks = db.events().observeAsks().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    /** Item whose feedback sheet is open (from a queue row or the player), null = closed. */
+    var feedbackFor by mutableStateOf<String?>(null)
+    var askDialog by mutableStateOf(false)
 
     var screen by mutableStateOf<Screen>(Screen.Queue)
     var syncing by mutableStateOf(false)
@@ -64,6 +96,43 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
         private set
     /** Id of the item the controller is playing (Player.Listener.onMediaItemTransition); the player screen follows it. */
     val nowPlaying = NowPlaying()
+    /** Pause while a voice note records, resume afterwards unless the user changed playback meanwhile (see [RecordingPlaybackPolicy]). */
+    private val recordingPolicy = RecordingPlaybackPolicy()
+    private val recordingListener = object : Player.Listener {
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            Log.i(TAG, "playWhenReady=$playWhenReady reason=$reason")
+            recordingPolicy.onPlayWhenReadyChanged(playWhenReady)
+        }
+    }
+    // --- microphone permission: the request must come from the Activity (registerForActivityResult), not from the
+    //     bottom-sheet's dialog window; MainActivity wires [requestMicPermission] / [openAppSettings] and reports back.
+    var micGranted by mutableStateOf(false)
+        private set
+    private var micDeniedOnce by mutableStateOf(false)
+    private var micCanAskAgain by mutableStateOf(true)
+    var requestMicPermission: () -> Unit = {}
+    var openAppSettings: () -> Unit = {}
+    val micState: MicState get() = micState(micGranted, micDeniedOnce, micCanAskAgain)
+
+    /** Called by the activity on start/resume with checkSelfPermission (the user may have changed it in Settings). */
+    fun refreshMic(granted: Boolean) { micGranted = granted }
+
+    /** Result of the system dialog ([canAskAgain] = shouldShowRequestPermissionRationale afterwards). */
+    fun onMicResult(granted: Boolean, canAskAgain: Boolean) {
+        micGranted = granted
+        if (!granted) { micDeniedOnce = true; micCanAskAgain = canAskAgain }
+        Log.i(TAG, "mic permission result: granted=$granted canAskAgain=$canAskAgain -> $micState")
+    }
+
+    /** The mic button was pressed while not READY: ask the system, or send the user to app settings when it will not ask any more. */
+    fun micPressed(): MicAction = onMicPress(micState).also {
+        when (it) {
+            MicAction.REQUEST_PERMISSION -> requestMicPermission()
+            MicAction.OPEN_SETTINGS -> { toast = "Microphone is blocked for this app: allow it in Settings"; openAppSettings() }
+            MicAction.START_RECORDING -> Unit
+        }
+    }
+
     /** Debug hook: item id to play as soon as the controller is connected (see MainActivity). */
     var pendingPlayId: String? = null
 
@@ -81,8 +150,22 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun setSort(s: QueueSort) {
+        sort.value = s
+        settings.queueSort = s.key
+        refreshPlaylist()
+    }
+
+    /** Back gesture / button: Summary → its player, everything else → the queue (the activity only exits from the queue). */
+    fun back() {
+        screen = when (val s = screen) {
+            is Screen.Summary -> Screen.Player(s.id)
+            else -> Screen.Queue
+        }
+    }
+
     /** What the Continue / Play all card offers (null = nothing playable). */
-    fun resumeItem(): Item? = resumeCandidate(items.value, lastPlayedId)
+    fun resumeItem(): Item? = resumeCandidate(items.value, lastPlayedId, sort.value)
 
     /** Play now if the controller and the row are ready, otherwise as soon as they are (debug intent hook). */
     fun playById(id: String) {
@@ -98,6 +181,7 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
         future.addListener({
             controller = future.get().also { c ->
                 c.addListener(nowPlaying)
+                c.addListener(recordingListener)
                 nowPlaying.set(c.currentMediaItem?.mediaId)
             }
             pendingPlayId?.let { id -> items.value.firstOrNull { it.id == id }?.let { pendingPlayId = null; play(it) } }
@@ -119,7 +203,8 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
             if (result.manifest > 0 || result.ok) {
                 lastSync = Events.nowIso().also { settings.lastSync = it }
             }
-            toast = if (result.ok) "Synced: ${result.manifest} items, ${result.downloaded} downloaded, ${result.pushed} events sent"
+            toast = if (result.ok) "Synced: ${result.manifest} items, ${result.downloaded} downloaded, ${result.pushed} events sent" +
+                (if (result.uploaded > 0) ", ${result.uploaded} voice notes" else "")
             else "Sync: " + result.errors.joinToString("; ")
             syncStep = ""
             syncing = false
@@ -136,7 +221,7 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
     /** Build the playlist (queue order, not skipped, unfinished) from [start] and play it from its saved position. */
     fun play(start: Item) {
         val c = controller ?: return
-        val playlist = playlistFor(items.value, start.id) ?: run { toast = "Not playable (not downloaded or skipped)"; return }
+        val playlist = playlistFor(items.value, start.id, sort.value) ?: run { toast = "Not playable (not downloaded or skipped)"; return }
         c.setMediaItems(playlist.items.map { it.toMediaItem() }, playlist.startIndex, (playlist.startPositionS * 1000).toLong())
         c.prepare()
         c.play()
@@ -153,7 +238,7 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
         val c = controller ?: return
         val current = c.currentMediaItem?.mediaId ?: return
         val idx = c.currentMediaItemIndex
-        val next = upcoming(items.value, current)
+        val next = upcoming(items.value, current, sort.value)
         val have = (idx + 1 until c.mediaItemCount).map { c.getMediaItemAt(it).mediaId }
         if (have == next.map { it.id }) return
         c.replaceMediaItems(idx + 1, c.mediaItemCount, next.map { it.toMediaItem() })
@@ -213,30 +298,138 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private val ratingDebounce = RatingDebouncer(RATING_SETTLE_MS)
+    private var ratingJob: Job? = null
+
+    /** Slider steps arrive here; one `rating` event is sent per interaction (after the slider rested, or on [flushRating]). */
     fun rate(item: Item, value: Int) {
-        viewModelScope.launch {
-            db.items().setRating(item.id, value)
-            db.events().add(Events.rating(item.id, settings.device, value))
-            toast = "Rated $value"
+        ratingDebounce.offer(item.id, value, item.rating, System.currentTimeMillis())?.let { commitRating(it) }
+        ratingJob?.cancel()
+        ratingJob = viewModelScope.launch {
+            delay(RATING_SETTLE_MS)
+            ratingDebounce.settled(System.currentTimeMillis())?.let { commitRating(it) }
         }
     }
 
-    fun note(item: Item, text: String) {
+    /** The sheet closed: send whatever rating is still waiting. */
+    fun flushRating() {
+        ratingJob?.cancel()
+        ratingDebounce.flush()?.let { commitRating(it) }
+    }
+
+    private fun commitRating(p: RatingDebouncer.Pending) {
+        viewModelScope.launch {
+            db.items().setRating(p.video, p.value)
+            db.events().add(Events.rating(p.video, settings.device, p.value))
+            toast = "Rated ${p.value}"
+        }
+    }
+
+    /** "Reopen" on a done ask: queue `ask_reopen {ask: <id>}`; the list shows it open again at once. */
+    fun reopenAsk(ask: Event) {
+        viewModelScope.launch {
+            db.events().add(Events.askReopen(settings.device, ask.id))
+            toast = "Ask reopened"
+        }
+    }
+
+    /** [positionS] = playback position when taken from the player (null from the queue). */
+    fun note(item: Item, text: String, positionS: Double? = null) {
         if (text.isBlank()) return
         viewModelScope.launch {
-            db.events().add(Events.note(item.id, settings.device, text.trim()))
+            db.events().add(Events.note(item.id, settings.device, text.trim(), positionS))
             toast = "Note queued"
+        }
+    }
+
+    /** Playback position of [item] if it is the one playing, else its saved position (for notes / voice notes). */
+    fun positionOf(item: Item): Double {
+        val c = controller
+        return if (c != null && c.currentMediaItem?.mediaId == item.id) c.currentPosition / 1000.0 else item.positionS
+    }
+
+    fun ask(text: String, video: String? = null) {
+        if (text.isBlank()) return
+        viewModelScope.launch {
+            db.events().add(Events.ask(settings.device, text.trim(), video))
+            toast = "Ask queued"
+        }
+    }
+
+    /** "Disagree" with a skip/demote verdict: dispute event + playable again locally. */
+    fun dispute(item: Item, text: String? = null) {
+        viewModelScope.launch {
+            applyDispute(store, item, settings.device, text)
+            toast = "Disputed: ${item.verdict}"
+            refreshPlaylist()
+        }
+    }
+
+    fun toggleTag(item: Item, tag: String, on: Boolean) {
+        viewModelScope.launch { applyTag(store, item, settings.device, tag, on) }
+    }
+
+    /** A voice-note hold starts: pause playback if it is playing (the mic must not hear the episode). */
+    fun recordingStarted() {
+        val c = controller
+        val playing = c != null && c.isPlaying
+        if (recordingPolicy.onRecordStart(playing)) { c?.pause(); Log.i(TAG, "recording: paused playback") }
+        else Log.i(TAG, "recording: playback not playing, nothing to pause")
+    }
+
+    /** The hold ended (clip, dropped, cancel or failure): resume only if we paused it and the user left it alone. */
+    fun recordingEnded() {
+        if (recordingPolicy.onRecordEnd()) { controller?.play(); Log.i(TAG, "recording ended: resumed playback") }
+        else Log.i(TAG, "recording ended: playback left as is")
+    }
+
+    /**
+     * A finished recording: queue the upload job (sent on the next sync, retried until the server accepts it).
+     * [kind] = [UploadKind.NOTE] for a voice note on [item], [UploadKind.ASK] for an audio ask ([item] may be null: not tied to a video).
+     */
+    fun addVoiceNote(item: Item?, file: File, positionS: Double, kind: String = UploadKind.NOTE) {
+        viewModelScope.launch {
+            db.uploads().save(AudioUpload(java.util.UUID.randomUUID().toString(), item?.id, settings.device, Events.nowIso(), positionS.coerceAtLeast(0.0), file.path, kind = kind))
+            toast = (if (kind == UploadKind.ASK) "Audio ask queued" else "Voice note queued") + " (${file.length() / 1024} KB)"
+            Log.i(TAG, "queued $kind clip ${file.name} for ${item?.id}")
+        }
+    }
+
+    /** Asks screen: read the server log once if an audio ask still waits for its transcript (same rule as the sheet). */
+    fun refreshAskTranscripts() {
+        if (awaitingTranscript(uploads.value.filter { it.kind == UploadKind.ASK }, remoteEvents.value).isEmpty()) return
+        viewModelScope.launch {
+            runCatching {
+                val client = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
+                val fetched = withContext(Dispatchers.IO) { ServerApi(client, settings.baseUrl).events() }
+                db.remoteEvents().save(fetched)
+            }.onFailure { Log.i(TAG, "ask transcript refresh skipped: ${it.message}") }
+        }
+    }
+
+    /** Sheet open: if some voice note still waits for its transcript, read the server log once (not a poll loop). */
+    fun refreshTranscripts(videoId: String) {
+        val waiting = awaitingTranscript(uploads.value.filter { it.video == videoId }, remoteEvents.value)
+        if (waiting.isEmpty()) return
+        viewModelScope.launch {
+            runCatching {
+                val client = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
+                val fetched = withContext(Dispatchers.IO) { ServerApi(client, settings.baseUrl).events(videoId) }
+                db.remoteEvents().save(fetched)
+            }.onFailure { Log.i(TAG, "transcript refresh skipped: ${it.message}") }
         }
     }
 
     override fun onCleared() {
         settings.removeListener(prefsListener)
         controller?.removeListener(nowPlaying)
+        controller?.removeListener(recordingListener)
         controller?.release()
         controller = null
     }
 
     companion object {
         const val TAG = "vsum.Sync"
+        const val RATING_SETTLE_MS = 700L
     }
 }

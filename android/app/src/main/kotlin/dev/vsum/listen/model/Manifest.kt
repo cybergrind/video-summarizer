@@ -34,7 +34,20 @@ data class ManifestItem(
     /** ranker reason (one line). */
     val reason: String? = null,
     @SerialName("assess_reason") val assessReason: String? = null,
-)
+    @SerialName("reason_tags") private val reasonTagsRaw: List<String>? = null,
+    @SerialName("assess_tags") private val assessTagsRaw: List<String>? = null,
+    @SerialName("overlaps") private val overlapsRaw: List<String>? = null,
+    @SerialName("links") private val linksRaw: List<String>? = null,
+) {
+    /** ranker reason tags (e.g. `ask:rust`, `fresh`); absent / null = none. */
+    val reasonTags: List<String> get() = reasonTagsRaw.orEmpty()
+    /** curator assessment tags (e.g. `overlap`, `second-hand`). */
+    val assessTags: List<String> get() = assessTagsRaw.orEmpty()
+    /** vault wikilinks of consumed videos this one overlaps with (`[[videos/<id>]]` or `videos/<id>`). */
+    val overlaps: List<String> get() = overlapsRaw.orEmpty()
+    /** the ranker's vault evidence links (topics / asks / videos). */
+    val links: List<String> get() = linksRaw.orEmpty()
+}
 
 val json = Json { ignoreUnknownKeys = true; explicitNulls = false; encodeDefaults = false }
 

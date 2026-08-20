@@ -7,11 +7,11 @@ const val FINISHED_RATIO = 0.95
 fun isFinished(positionS: Double, duration: Double?): Boolean =
     duration != null && duration > 0 && positionS / duration >= FINISHED_RATIO
 
-/** Queue order: curator priority ascending (unranked last), then newest run first, then manifest order. */
-val QUEUE_COMPARATOR: Comparator<Item> =
-    compareBy<Item, Int?>(nullsLast()) { it.priority }.thenByDescending { it.run }.thenBy { it.sortKey }
+/** Default queue order: curator priority ascending (unranked last), then newest run first, then manifest order. */
+val QUEUE_COMPARATOR: Comparator<Item> = queueComparator(QueueSort())
 
-fun queueOrder(items: List<Item>): List<Item> = items.sortedWith(QUEUE_COMPARATOR)
+/** Queue order for the chosen sort (see [queueComparator]); the default is the priority order the server intends. */
+fun queueOrder(items: List<Item>, sort: QueueSort = QueueSort()): List<Item> = items.sortedWith(queueComparator(sort))
 
 fun unplayedSeconds(items: List<Item>): Double =
     items.filter { !it.finished && it.duration != null }.sumOf { maxOf(0.0, it.duration!! - it.positionS) }
@@ -23,7 +23,7 @@ fun formatUnplayed(seconds: Double): String {
     return if (h > 0) "$h h ${m.toString().padStart(2, '0')} min" else "$m min"
 }
 
-/** The single prune rule (plan A6): delete local audio only for ids whose finished/skip event the server accepted. */
+/** The single prune rule (plan A6): delete local audio only for ids that [retiredIds] says are retired. */
 fun pruneCandidates(items: List<Item>, acceptedRetired: Set<String>): List<Item> =
     items.filter { it.audioPath != null && it.id in acceptedRetired }
 
@@ -72,17 +72,17 @@ data class Playlist(val items: List<Item>, val startIndex: Int, val startPositio
  * The playlist for "play [startId] then everything after it": queue order, playable, unfinished (plus the start item
  * itself even if finished so a done item can be replayed). Null when the start item is not playable.
  */
-fun playlistFor(items: List<Item>, startId: String): Playlist? {
+fun playlistFor(items: List<Item>, startId: String, sort: QueueSort = QueueSort()): Playlist? {
     val start = items.firstOrNull { it.id == startId && isPlayable(it) } ?: return null
-    val list = queueOrder(items).filter { isPlayable(it) && (!it.finished || it.id == startId) }
+    val list = queueOrder(items, sort).filter { isPlayable(it) && (!it.finished || it.id == startId) }
     val index = list.indexOfFirst { it.id == startId }
     if (index < 0) return null
     return Playlist(list, index, if (start.finished) 0.0 else start.positionS)
 }
 
 /** Upcoming items after the current one, for refreshing a live playlist without touching what is playing. */
-fun upcoming(items: List<Item>, currentId: String): List<Item> {
-    val ordered = queueOrder(items).filter { isPlayable(it) && !it.finished }
+fun upcoming(items: List<Item>, currentId: String, sort: QueueSort = QueueSort()): List<Item> {
+    val ordered = queueOrder(items, sort).filter { isPlayable(it) && !it.finished }
     val idx = ordered.indexOfFirst { it.id == currentId }
     return if (idx >= 0) ordered.drop(idx + 1) else ordered
 }
@@ -91,10 +91,10 @@ fun upcoming(items: List<Item>, currentId: String): List<Item> {
  * What the Continue / Play all card offers: the last played item if it is still playable and unfinished,
  * otherwise the first playable unfinished item in queue order (null = nothing to play).
  */
-fun resumeCandidate(items: List<Item>, lastPlayedId: String?): Item? {
+fun resumeCandidate(items: List<Item>, lastPlayedId: String?, sort: QueueSort = QueueSort()): Item? {
     val last = lastPlayedId?.let { id -> items.firstOrNull { it.id == id } }
     if (last != null && isPlayable(last) && !last.finished) return last
-    return queueOrder(items).firstOrNull { isPlayable(it) && !it.finished }
+    return queueOrder(items, sort).firstOrNull { isPlayable(it) && !it.finished }
 }
 
 /** Caption under a row: "boost · why" from the curator, else the ranker reason; null when there is nothing to say. */

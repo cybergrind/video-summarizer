@@ -2,28 +2,37 @@
 
 import json
 import logging
+import math
 import re
 import shutil
+import uuid
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Annotated
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from video_summarizer.feedback import (
+    AUDIO_DIR,
     append_events,
+    debounced,
     latest_positions,
     load_events,
     notes_by_video,
+    rebuild_kb,
+    release_audio_note,
+    reserve_audio_note,
     retired_ids,
     validate_event,
 )
 from video_summarizer.nav import build_nav, list_dir
 from video_summarizer.pipeline import process
 from video_summarizer.summarize import looks_like_html
+from video_summarizer.transcribe import transcribe
 
 
 log = logging.getLogger(__name__)
@@ -36,6 +45,25 @@ CURATOR_NAME = 'curator.json'
 AGENTS_DIR = 'agents'
 _TITLE_RE = re.compile(r'<title>(.*?)</title>', re.IGNORECASE | re.DOTALL)
 _TITLE_PREFIX = re.compile(r'^\s*Video Summary\s*[—:-]\s*', re.IGNORECASE)
+
+# Audio notes (POST /api/feedback/audio): accepted uploads and their on-disk extension.
+AUDIO_NOTE_MAX_BYTES = 25 * 1024 * 1024
+AUDIO_NOTE_TYPES = {
+    'audio/mp4': 'm4a',
+    'audio/m4a': 'm4a',
+    'audio/x-m4a': 'm4a',
+    'audio/aac': 'm4a',
+    'audio/ogg': 'ogg',
+    'audio/opus': 'ogg',
+    'audio/wav': 'wav',
+    'audio/x-wav': 'wav',
+    'audio/wave': 'wav',
+}
+AUDIO_NOTE_EXTS = {'m4a', 'ogg', 'wav'}
+AUDIO_KINDS = {'note': 'audio_note', 'ask': 'ask'}  # form field `kind` -> appended event type
+
+# Transcriber for audio notes: audio path -> (text, language code).
+Transcriber = Callable[[Path], tuple[str, str]]
 
 
 class AddRequest(BaseModel):
@@ -125,6 +153,10 @@ def _duration(run_dir: Path) -> float | None:
         return None
 
 
+def _str_list(raw: object) -> list[str]:
+    return [t for t in raw if isinstance(t, str)] if isinstance(raw, list) else []
+
+
 def _manifest_item(out_root: Path, run_dir: Path) -> dict | None:
     """One playable agent item (meta.json + audio.mp3), or None. The summary is
     optional: `summarized` is False until a valid summary.html exists (a stale
@@ -149,6 +181,11 @@ def _manifest_item(out_root: Path, run_dir: Path) -> dict | None:
         'verdict': assessed.get('verdict'),
         'assess_reason': assessed.get('reason'),
         'reason': curator.get('reason'),
+        'reason_tags': _str_list(curator.get('reason_tags')),
+        'links': _str_list(curator.get('links')),
+        'explore': bool(curator.get('explore')),
+        'assess_tags': _str_list(assessed.get('reason_tags')),
+        'overlaps': _str_list(assessed.get('overlaps')),
         'summarized': summarized,
         'title': _title(run_dir),
         'channel': curator.get('channel') or info.get('channel'),
@@ -185,11 +222,23 @@ def list_manifest(out_root: Path) -> list[dict]:
     return items
 
 
+RESERVED_DIRS = {AGENTS_DIR, 'feedback', 'kb', 'eval'}  # never a video: events, vault, runs, reports
+
+
 def _resolve_run_dir(out_root: Path, video_id: str) -> Path:
     """Resolve out_root/<video_id>, rejecting anything that escapes out_root."""
     run_dir = (out_root / video_id).resolve()
     if run_dir.parent != out_root.resolve():
         raise HTTPException(status_code=400, detail='invalid video id')
+    return run_dir
+
+
+def _video_dir(out_root: Path, video_id: str) -> Path:
+    """A directory delete/retry may act on: under out_root, not reserved (feedback/, kb/, agents/,
+    eval/), and actually a video (meta.json or summary.html present); 404 otherwise."""
+    run_dir = _resolve_run_dir(out_root, video_id)
+    if run_dir.name in RESERVED_DIRS or not ((run_dir / META_NAME).is_file() or (run_dir / SUMMARY_HTML).is_file()):
+        raise HTTPException(status_code=404, detail='unknown video')
     return run_dir
 
 
@@ -202,10 +251,59 @@ def _process_logging(url: str, out_root: Path, **opts: object) -> None:
         log.exception('Failed to process %s', url)
 
 
-def create_app(out_root: Path, runner: Callable[[str], object] | None = None) -> FastAPI:
+def whisper_transcriber(model: str = 'large-v3-turbo', device: str = 'cuda') -> Transcriber:
+    """Audio-note transcriber on the pipeline's whisper path. Whisper's raw output
+    lands in a sibling directory named after the file (it carries the language)."""
+
+    def run(audio: Path) -> tuple[str, str]:
+        work = audio.with_suffix('')
+        work.mkdir(parents=True, exist_ok=True)
+        transcribe(audio, work, model=model, device=device)
+        segments = json.loads((work / 'transcript.json').read_text())
+        raw = _read_json(work / f'{audio.stem}.json')
+        return ' '.join(seg['text'] for seg in segments if seg['text']).strip(), str(raw.get('language') or '')
+
+    return run
+
+
+def _audio_note_ext(upload: UploadFile) -> str | None:
+    ext = Path(upload.filename or '').suffix.lstrip('.').lower()
+    if ext in AUDIO_NOTE_EXTS:
+        return ext
+    return AUDIO_NOTE_TYPES.get((upload.content_type or '').split(';')[0].strip().lower())
+
+
+def create_app(
+    out_root: Path,
+    runner: Callable[[str], object] | None = None,
+    transcriber: Transcriber | None = None,
+    on_events: Callable[[], object] | None = None,
+) -> FastAPI:
+    """`runner` processes a queued URL, `transcriber` turns an audio note into
+    (text, lang) (default: whisper), `on_events` fires after every accepted event
+    batch (default: debounced out/kb rebuild, see feedback.rebuild_kb)."""
     out_root.mkdir(parents=True, exist_ok=True)
     base_runner = runner if runner is not None else (lambda url: _process_logging(url, out_root))
+    transcribe_note = transcriber if transcriber is not None else whisper_transcriber()
+    events_changed = on_events if on_events is not None else debounced(lambda: rebuild_kb(out_root))
     processing: set[str] = set()  # URLs currently being worked on (for live status)
+
+    def transcribe_audio_note(event: dict, audio: Path) -> None:
+        """Background: transcribe, then append the audio_note / ask event. A failed or
+        empty transcription still records the event (empty text + error) so the clip is
+        never lost and the app can show what happened."""
+        try:
+            text, lang = transcribe_note(audio)
+            event = {**event, 'text': text, 'lang': lang}
+            if not text:
+                log.warning('%s transcription of %s is empty', event['type'], audio)
+                event['error'] = 'empty transcript'
+        except Exception as exc:
+            log.exception('%s transcription failed for %s', event['type'], audio)
+            event = {**event, 'text': '', 'lang': '', 'error': str(exc)}
+        append_events(out_root, [event])
+        release_audio_note(out_root, event['id'])
+        events_changed()
 
     def run(url: str) -> None:
         processing.add(url)
@@ -227,8 +325,7 @@ def create_app(out_root: Path, runner: Callable[[str], object] | None = None) ->
 
     @app.post('/api/videos/{video_id}/retry', status_code=202)
     def retry_video(video_id: str, background: BackgroundTasks) -> dict:
-        run_dir = _resolve_run_dir(out_root, video_id)
-        meta = run_dir / META_NAME
+        meta = _video_dir(out_root, video_id) / META_NAME
         if not meta.is_file():
             raise HTTPException(status_code=404, detail='unknown video')
         try:
@@ -241,9 +338,7 @@ def create_app(out_root: Path, runner: Callable[[str], object] | None = None) ->
 
     @app.delete('/api/videos/{video_id}')
     def delete_video(video_id: str) -> dict:
-        run_dir = _resolve_run_dir(out_root, video_id)
-        if run_dir.is_dir():
-            shutil.rmtree(run_dir)
+        shutil.rmtree(_video_dir(out_root, video_id))
         return {'status': 'deleted', 'id': video_id}
 
     @app.get('/api/manifest')
@@ -255,7 +350,62 @@ def create_app(out_root: Path, runner: Callable[[str], object] | None = None) ->
         for event in events:
             if (error := validate_event(event)) is not None:
                 raise HTTPException(status_code=422, detail=error)
-        return {'accepted': append_events(out_root, events)}
+        accepted = append_events(out_root, events)
+        if events:
+            events_changed()
+        return {'accepted': accepted}
+
+    @app.get('/api/feedback/events')
+    def get_events(video: str | None = None) -> list[dict]:
+        events = load_events(out_root)
+        return events if video is None else [e for e in events if e.get('video') == video]
+
+    @app.post('/api/feedback/audio', status_code=202)
+    async def post_audio_note(
+        background: BackgroundTasks,
+        audio: Annotated[UploadFile, File()],
+        device: Annotated[str, Form()],
+        video: Annotated[str | None, Form()] = None,
+        position_s: Annotated[float | None, Form()] = None,
+        kind: Annotated[str, Form()] = 'note',
+        ts: Annotated[str | None, Form()] = None,
+        id: Annotated[str | None, Form()] = None,
+    ) -> dict:
+        if kind not in AUDIO_KINDS:
+            raise HTTPException(status_code=422, detail=f'kind must be one of {", ".join(sorted(AUDIO_KINDS))}')
+        if not device:
+            raise HTTPException(status_code=422, detail='device is required')
+        if kind == 'note' and (not video or position_s is None or not math.isfinite(position_s) or position_s < 0):
+            raise HTTPException(status_code=422, detail='video, device and a finite position_s >= 0 are required')
+        ext = _audio_note_ext(audio)
+        if ext is None:
+            raise HTTPException(status_code=415, detail='audio must be m4a, ogg or wav')
+        event_id = id or str(uuid.uuid4())
+        data = await audio.read(AUDIO_NOTE_MAX_BYTES + 1)
+        if len(data) > AUDIO_NOTE_MAX_BYTES:
+            raise HTTPException(status_code=413, detail=f'audio larger than {AUDIO_NOTE_MAX_BYTES} bytes')
+        rel = AUDIO_DIR / f'{uuid.uuid4()}.{ext}'
+        event = {
+            'id': event_id,
+            'ts': ts or datetime.now(UTC).isoformat(timespec='seconds'),
+            'video': video or None,
+            'device': device,
+            'type': AUDIO_KINDS[kind],
+            'audio_path': rel.as_posix(),
+        }
+        if kind == 'note':
+            event['position_s'] = position_s
+        # Reserve the id durably before anything slow: a retry (same client id) while the first
+        # upload is still transcribing gets the same id/path back and schedules nothing.
+        record, created = reserve_audio_note(out_root, event)
+        if not created:
+            status = 'known' if 'text' in record else 'pending'
+            return {'id': event_id, 'status': status, 'audio_path': record.get('audio_path')}
+        path = out_root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        background.add_task(transcribe_audio_note, event, path)
+        return {'id': event_id, 'status': 'accepted', 'audio_path': rel.as_posix()}
 
     @app.get('/api/nav')
     def get_nav() -> dict:
@@ -298,7 +448,8 @@ def main() -> None:
     def runner(url: str) -> None:
         _process_logging(url, args.out, whisper_model=args.whisper_model, whisper_device=args.whisper_device)
 
-    uvicorn.run(create_app(args.out, runner=runner), host=args.host, port=args.port)
+    app = create_app(args.out, runner=runner, transcriber=whisper_transcriber(args.whisper_model, args.whisper_device))
+    uvicorn.run(app, host=args.host, port=args.port)
 
 
 UI_HTML = Path(__file__).with_name('ui') / 'index.html'

@@ -6,6 +6,11 @@ import dev.vsum.listen.logic.playlistFor
 import dev.vsum.listen.logic.resumeCandidate
 import dev.vsum.listen.logic.upcoming
 import dev.vsum.listen.logic.verdictCaption
+import dev.vsum.listen.logic.verdictInfo
+import dev.vsum.listen.logic.evidenceOf
+import dev.vsum.listen.logic.Evidence
+import dev.vsum.listen.logic.listFrom
+import dev.vsum.listen.logic.listJson
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -89,6 +94,48 @@ class PlaylistTest {
         assertEquals("keep · ranker says", verdictCaption(item("a").copy(verdict = "keep", reason = "ranker says")))
         assertEquals("ranker says", verdictCaption(item("a").copy(reason = "ranker says")))
         assertEquals("skip", verdictCaption(item("a").copy(verdict = "skip", assessReason = "  ")))
+    }
+}
+
+class VerdictInfoTest {
+    private val a = item("a").copy(
+        verdict = "demote", assessReason = "seen it", reason = "ranker", reasonTags = listJson(listOf("ask:rust", "fresh")),
+        assessTags = listJson(listOf("overlap", "fresh")), overlaps = listJson(listOf("[[videos/b]]", "[[videos/zzz|Some title]]")),
+        links = listJson(listOf("asks/2026-08-20-rust", "videos/c")),
+    )
+    private val library = listOf(a, item("b").copy(title = "B video"), item("c").copy(title = "C video"))
+
+    @Test
+    fun listJsonRoundTripsAndToleratesLegacyValues() {
+        assertEquals(listOf("x", "y,z"), listFrom(listJson(listOf("x", "y,z"))))
+        assertEquals(emptyList<String>(), listFrom(""))
+        assertEquals(emptyList<String>(), listFrom("[]"))
+        assertEquals(emptyList<String>(), listFrom("garbage"))
+    }
+
+    @Test
+    fun captionBuilderIncludesTagsFromBothStagesDeduplicated() {
+        val info = verdictInfo(a, library)
+        assertEquals("demote · seen it", info.caption)
+        assertEquals(listOf("overlap", "fresh", "ask:rust"), info.tags)   // curator tags first, then ranker, no repeats
+        assertEquals(emptyList<String>(), verdictInfo(item("plain"), library).tags)
+        assertNull(verdictInfo(item("plain"), library).caption)
+    }
+
+    @Test
+    fun evidenceResolvesLocalTitlesElseShowsTheLinkText() {
+        val ev = evidenceOf(a, library)
+        assertEquals(
+            listOf(
+                Evidence("videos/b", "B video", overlap = true),
+                Evidence("videos/zzz", "Some title", overlap = true),
+                Evidence("asks/2026-08-20-rust", "asks/2026-08-20-rust", overlap = false),
+                Evidence("videos/c", "C video", overlap = false),
+            ),
+            ev,
+        )
+        assertEquals(listOf("B video", "Some title"), verdictInfo(a, library).disputedOverlaps)
+        assertEquals(emptyList<Evidence>(), evidenceOf(item("plain"), library))
     }
 }
 

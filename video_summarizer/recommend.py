@@ -1,6 +1,9 @@
 """Simplest recommender: profile the user from YouTube history + local summaries,
-collect fresh (<= N days) candidates from the personalised feeds and from
-Belarus trends, rank them with claude, summarize the top picks, write a digest.
+collect fresh (<= N days) candidates from the personalised feeds, Belarus trends,
+RSS/trusted channels, this week's YouTube search for the profile's interest areas and research
+notes, drop what the listener already saw (stage 1, `sources.prefilter`), rank the rest with
+claude in parallel batches over the vault context (stage 2), pick an hours budget with an explore
+slot spread over channels / topics / source families / durations, summarize the picks, write a digest.
 
 Every step caches its result as JSON in the run dir, so a re-run resumes.
 
@@ -20,13 +23,17 @@ import subprocess
 import sys
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from video_summarizer import kb, sources
 from video_summarizer.download import DEFAULT_COOKIES_FROM_BROWSER, _base_args, download_audio
 from video_summarizer.feedback import history_lines, load_events
+from video_summarizer.kb import KB_DIR, slugify
 from video_summarizer.pipeline import process
+from video_summarizer.research import RESEARCH_DIR, disputed, exposure_ids
 from video_summarizer.summarize import DEFAULT_AGENT_CMD
 
 
@@ -36,6 +43,28 @@ FLAT_FMT = '%(id)s\t%(channel)s\t%(duration)s\t%(view_count)s\t%(title)s'
 PROBE_FMT = '%(id)s\t%(upload_date)s\t%(view_count)s\t%(duration)s\t%(channel)s\t%(title)s'
 TRENDS_RSS = 'https://trends.google.com/trending/rss?geo={geo}'
 PROMPTS = Path(__file__).parent / 'recommend_prompts'
+
+# Controlled vocabulary for the ranker's / assessor's `reason_tags` (unknown tags are dropped).
+REASON_TAGS = (
+    'matches-profile',
+    'trusted-channel',
+    'asked',
+    'research-agreed',
+    'explore',
+    'off-profile',
+    'significant-news',
+    'likely-clickbait',
+    'second-hand',
+    'below-level',
+)
+ASSESS_TAGS = (*REASON_TAGS, 'deeper-than-title', 'padded', 'visual-only')
+EXPLORE_TAGS = frozenset({'explore', 'off-profile'})
+MAX_TOPIC_WORDS = 5
+SEED_TOPIC_WORDS = 3
+SEED_STOPWORDS = frozenset(['a', 'an', 'as', 'the', 'of', 'for', 'in', 'on', 'to', 'vs', 'with'])
+DEFAULT_BATCH = 30
+UNKNOWN_DURATION_S = 20 * 60
+OVERLAP_VIDEOS = 5
 
 
 # ----------------------------------------------------------------- yt-dlp glue
@@ -79,16 +108,22 @@ def _flat(url: str, n: int, *, cookies: bool = True, proxy: str | None = None, s
     return rows
 
 
-def probe(ids: list[str], workers: int = 3) -> dict[str, dict]:
-    """Full metadata (upload_date, exact views...) for ids — ~4 s/id, so in parallel chunks."""
-    ids = list(dict.fromkeys(ids))
-    chunks = [ids[i::workers] for i in range(workers)] if ids else []
+PROBE_CHUNK = 20
 
-    def one(chunk: list[str]) -> list[str]:
-        return _yt(['--skip-download', '--print', PROBE_FMT, *chunk], timeout=60 * max(4, len(chunk))) if chunk else []
+
+def probe(ids: list[str], workers: int = 6, chunk: int = PROBE_CHUNK) -> dict[str, dict]:
+    """Full metadata (upload_date, exact views...) for ids — ~4 s/id, so `workers` parallel yt-dlp
+    calls of `chunk` ids each (small chunks and --ignore-errors, so one broken id costs one id)."""
+    ids = list(dict.fromkeys(ids))
+    chunks = [ids[i : i + chunk] for i in range(0, len(ids), max(1, chunk))]
+
+    def one(part: list[str]) -> list[str]:
+        # full URLs: a bare id starting with '-' would be parsed as an option and fail the whole call
+        urls = [f'https://www.youtube.com/watch?v={v}' for v in part]
+        return _yt(['--ignore-errors', '--skip-download', '--print', PROBE_FMT, *urls], timeout=60 * max(4, len(part)))
 
     out: dict[str, dict] = {}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         for lines in pool.map(one, chunks):
             for line in lines:
                 parts = line.split('\t', 5)
@@ -104,6 +139,8 @@ def probe(ids: list[str], workers: int = 3) -> dict[str, dict]:
                     'title': title,
                     'url': f'https://www.youtube.com/watch?v={vid}',
                 }
+    if len(out) < len(ids):
+        log.warning('probe: %d of %d ids returned no metadata', len(ids) - len(out), len(ids))
     return out
 
 
@@ -159,11 +196,12 @@ def local_library(out_root: Path) -> list[dict]:
     return items
 
 
-def _claude_file(prompt: str, target: Path, timeout: int = 600) -> str:
-    """Ask claude -p to write `target` (same Write-tool pattern as summarize.py); return its content."""
+def _claude_file(prompt: str, target: Path, timeout: int = 600, agent_cmd: str | None = None) -> str:
+    """Ask claude -p (or `agent_cmd`, same stdin contract) to write `target`; return its content."""
     target.unlink(missing_ok=True)
     stdin = f'{prompt}\nTarget file: {target.resolve()}\n'
-    res = subprocess.run(shlex.split(DEFAULT_AGENT_CMD), input=stdin, capture_output=True, text=True, timeout=timeout)
+    cmd = shlex.split(agent_cmd or DEFAULT_AGENT_CMD)
+    res = subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=timeout, check=False)
     if not target.is_file():
         raise RuntimeError(f'claude did not write {target}: {res.stdout[:300]!r} {res.stderr[:300]!r}')
     return target.read_text()
@@ -250,40 +288,430 @@ def region_candidates(
     return topics, _cached(run_dir, f'candidates_{geo}.json', make)
 
 
+# ------------------------------------------------- feeds + research (sources.py / research.py)
+def _http(url: str) -> bytes:
+    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return resp.read()
+
+
+def research_candidates(out_root: Path, days: int, today: datetime) -> list[dict]:
+    """Rows from kb/research/<date>-<slug>.json written in the last `days`, tagged
+    research:<agent>, with the agents' `why` + evidence links as `evidence` and asks as `reason`."""
+    cutoff = (today - timedelta(days=days)).strftime('%Y-%m-%d')
+    rows = []
+    for path in sorted((out_root / KB_DIR / RESEARCH_DIR).glob('*.json')):
+        try:
+            data = json.loads(path.read_text())
+        except json.JSONDecodeError, OSError:
+            continue
+        if not isinstance(data, dict) or (data.get('date') or '') < cutoff:
+            continue
+        for c in data.get('candidates', []):
+            ev = c.get('why') or ''
+            if c.get('evidence_urls'):
+                ev += ' (' + ', '.join(c['evidence_urls'][:3]) + ')'
+            row = {
+                'id': c['id'],
+                'title': c.get('title') or c['id'],
+                'channel': None,
+                'duration': None,
+                'url': c.get('url') or f'https://www.youtube.com/watch?v={c["id"]}',
+                'sources': [f'research:{a}' for a in c.get('agents', [])] or ['research'],
+                'evidence': f'{ev} [[{RESEARCH_DIR}/{path.stem}]]',
+            }
+            if data.get('reason'):
+                row['reason_tag'] = data['reason']
+            rows.append(row)
+    return rows
+
+
+def extra_candidates(
+    run_dir: Path,
+    out_root: Path,
+    exclude: set[str],
+    days: int,
+    today: datetime,
+    profile: str = '',
+    search_areas: int = 6,
+) -> list[dict]:
+    """RSS subscriptions + trusted channels + back-catalog/related of liked videos + this week's
+    YouTube search for the profile's top `search_areas` interest areas + research notes, through
+    the stage-1 prefilter, probed like the personal feeds. RSS/search rows must be fresh (`days`);
+    research/backfill rows are kept regardless of age (asks ignore age)."""
+
+    def make() -> list[dict]:
+        vault = out_root / KB_DIR
+        ctx = sources.Context(vault=vault, yt=_yt, http=_http)
+        rules = (vault / 'rules.md').read_text() if (vault / 'rules.md').is_file() else ''
+        allow = disputed(out_root)
+        exposure = (exclude | exposure_ids(out_root)) - allow
+        areas = sources.profile_areas(profile, search_areas)
+        feeds = sources.collect(
+            [sources.RssSubscriptions(), sources.TrustedChannels(), sources.Related(), sources.ProfileSearch(areas)],
+            ctx,
+        )
+        cutoff = (today - timedelta(days=days)).strftime('%Y-%m-%d')
+        rows = [
+            c.row()
+            for c in sources.prefilter(feeds, vault, exposure, rules, set(), allow=allow)
+            if not c.published or c.published >= cutoff
+        ]
+        seen = {r['id'] for r in rows}
+        rows += [r for r in research_candidates(out_root, 30, today) if r['id'] not in exposure and r['id'] not in seen]
+        meta = _cached(run_dir, 'probe_extra.json', lambda: probe([r['id'] for r in rows]))
+        out = []
+        for row in rows:
+            m = meta.get(row['id']) or {}
+            merged = {**row, **{k: v for k, v in m.items() if v is not None}}
+            if merged.get('duration') and merged['duration'] < 120:
+                continue
+            out.append(merged)
+        out.sort(key=lambda r: (len(r['sources']), r.get('upload_date') or ''), reverse=True)
+        return out
+
+    return _cached(run_dir, 'candidates_extra.json', make)
+
+
 def _fmt_row(r: dict) -> str:
     mins = (r.get('duration') or 0) // 60
     return (
         f'- id={r["id"]} | {r.get("upload_date")} | {mins} min | {r.get("view_count")} views | '
         f'{r.get("channel")} | {r["title"]} | src={",".join(r["sources"])}'
+        + (f' | evidence={r["evidence"]}' if r.get('evidence') else '')
     )
 
 
+def topic_slug(raw: object, known: list[str]) -> str | None:
+    """Canonical kebab topic slug: strips wikilink/`topics/` wrapping, kb.slugify, at most
+    MAX_TOPIC_WORDS words; an existing vault slug is reused verbatim when it matches."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.startswith('[[') and text.endswith(']]'):
+        text = text[2:-2]
+    text = text.split('|', 1)[0].removeprefix('topics/').strip()
+    slug = slugify(text) if text.strip(' -') else ''
+    if not slug or slug == 'untitled':
+        return None
+    slug = '-'.join(slug.split('-')[:MAX_TOPIC_WORDS])
+    return next((k for k in known if slug == k), slug)
+
+
+def _links(raw: object) -> list[str]:
+    out: list[str] = []
+    for item in raw if isinstance(raw, list) else []:
+        if isinstance(item, str) and item.strip():
+            found = kb.links_in(item) if '[[' in item else [item.strip().removesuffix('.md')]
+            out += [t for t in found if t and t not in out]
+    return out
+
+
+def _tags(raw: object, allowed: tuple[str, ...]) -> list[str]:
+    out: list[str] = []
+    for t in raw if isinstance(raw, list) else []:
+        if isinstance(t, str) and t.strip().lower() in allowed and t.strip().lower() not in out:
+            out.append(t.strip().lower())
+    return out
+
+
+def normalize_pick(raw: object, known_topics: list[str]) -> dict | None:
+    """One ranker row -> {id, priority, reason, topic, reason_tags, links, explore}; None when unusable."""
+    if not isinstance(raw, dict) or not isinstance(raw.get('id'), str) or not raw['id'].strip():
+        return None
+    try:
+        priority = int(raw.get('priority'))  # type: ignore[arg-type]
+    except TypeError, ValueError:
+        return None
+    tags = _tags(raw.get('reason_tags'), REASON_TAGS)
+    return {
+        'id': raw['id'].strip(),
+        'priority': priority,
+        'reason': str(raw.get('reason') or '').strip(),
+        'topic': topic_slug(raw.get('topic'), known_topics),
+        'reason_tags': tags,
+        'links': _links(raw.get('links')),
+        'explore': bool(EXPLORE_TAGS & set(tags)),
+    }
+
+
+def _batches(rows: list[dict], size: int) -> list[list[dict]]:
+    if not rows:
+        return []
+    n = -(-len(rows) // max(1, size))
+    return [rows[i::n] for i in range(n)]
+
+
+RANK_WORKERS = 4
+
+
+def _rank_batch(
+    run_dir: Path, i: int, batch: list[dict], prompt: str, agent_cmd: str | None, retries: int = 1
+) -> Path | None:
+    """One ranking call -> rank_<i>.json; a timeout/missing output is retried `retries` times, then the
+    batch is skipped (logged; a resumed run re-asks for it)."""
+    out = run_dir / f'rank_{i}.json'
+    for attempt in range(retries + 1):
+        try:
+            _claude_file(prompt, out, agent_cmd=agent_cmd)
+            return out
+        except (subprocess.TimeoutExpired, RuntimeError) as exc:
+            log.warning('ranker batch %d attempt %d failed: %s', i, attempt + 1, str(exc)[:200])
+    log.error('ranker batch %d skipped (%d candidates not ranked this run)', i, len(batch))
+    return None
+
+
 def rank(
-    run_dir: Path, profile: str, personal: list[dict], region: list[dict], geo: str, n_summaries: int
+    run_dir: Path,
+    context_text: str,
+    candidates: list[dict],
+    geo: str,
+    *,
+    known_topics: list[str] | None = None,
+    batch_size: int = DEFAULT_BATCH,
+    agent_cmd: str | None = None,
+    workers: int = RANK_WORKERS,
 ) -> list[dict]:
+    """Stage 2: claude ranks the (stage-1 filtered) candidates over the vault context, in batches
+    of `batch_size` (`workers` in parallel; a batch whose call fails twice is skipped, not fatal);
+    per-batch priorities are merged (priority, then batch order) and renumbered.
+    Cached as picks.json; batch outputs as rank_<i>.json."""
     target = run_dir / 'picks.json'
+    known = list(known_topics or [])
     if not target.is_file():
-        prompt = (
-            (PROMPTS / 'rank.md')
-            .read_text()
-            .format(
-                profile=profile,
-                personal='\n'.join(map(_fmt_row, personal)) or '(none)',
-                region='\n'.join(map(_fmt_row, region)) or '(none)',
+        batches = _batches(candidates, batch_size)
+        template = (PROMPTS / 'rank.md').read_text()
+
+        def prompt_for(batch: list[dict]) -> str:
+            return template.format(
+                context=context_text or '(empty knowledge base)',
+                candidates='\n'.join(map(_fmt_row, batch)) or '(none)',
                 geo=geo,
-                n_summaries=n_summaries,
+                topics=', '.join(known) or '(none yet — create sparingly)',
+                tags=', '.join(REASON_TAGS),
             )
-        )
-        _claude_file(prompt, target)
+
+        todo = [(i, b) for i, b in enumerate(batches) if not (run_dir / f'rank_{i}.json').is_file()]
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            list(pool.map(lambda ib: _rank_batch(run_dir, ib[0], ib[1], prompt_for(ib[1]), agent_cmd), todo))
+        merged: list[tuple[int, int, dict]] = []
+        for i, batch in enumerate(batches):
+            out = run_dir / f'rank_{i}.json'
+            if not out.is_file():
+                continue
+            rows = json.loads(out.read_text())
+            ids = {r['id'] for r in batch}
+            for raw in rows if isinstance(rows, list) else []:
+                pick = normalize_pick(raw, known)
+                if pick is None or pick['id'] not in ids:
+                    log.warning('ranker batch %d: dropped row %r', i, str(raw)[:80])
+                    continue
+                if pick['topic'] and pick['topic'] not in known:
+                    known.append(pick['topic'])
+                merged.append((pick['priority'], i, pick))
+        merged.sort(key=lambda t: (t[0], t[1]))
+        picks = [{**pick, 'priority': n} for n, (_, _, pick) in enumerate(merged, 1)]
+        if missing := [i for i in range(len(batches)) if not (run_dir / f'rank_{i}.json').is_file()]:
+            log.warning('ranking incomplete (batches %s skipped); delete %s to rank them on resume', missing, target)
+        target.write_text(json.dumps(picks, ensure_ascii=False, indent=1))
     picks = json.loads(target.read_text())
-    known = {r['id']: r for r in personal + region}
-    valid = [{**known[p['id']], **p} for p in picks if p.get('id') in known]
+    by_id = {r['id']: r for r in candidates}
+    valid = [{**by_id[p['id']], **p} for p in picks if p.get('id') in by_id]
     if len(valid) != len(picks):
         log.warning('ranker returned %d unknown ids (dropped)', len(picks) - len(valid))
     return valid
 
 
-CURATOR_KEYS = ('channel', 'view_count', 'upload_date', 'duration', 'reason', 'priority', 'sources', 'trend')
+def seed_topics(out_root: Path, profile: str) -> list[str]:
+    """Topic slugs every ranking batch is told to reuse: the vault's topic notes plus the profile's
+    interest areas (slugified), so parallel batches do not each invent their own spelling."""
+    known = sorted(p.stem for p in (out_root / KB_DIR / 'topics').glob('*.md'))
+    for area in sources.profile_areas(profile, n=12):
+        head = re.split(r'\s*[/&:,(]\s*|\s+and\s+', area, maxsplit=1)[0]  # "AI bubble & AI industry" -> "AI bubble"
+        slug = topic_slug(head, known)
+        if not slug:
+            continue
+        words = [w for w in slug.split('-') if w not in SEED_STOPWORDS] or slug.split('-')
+        if (slug := '-'.join(words[:SEED_TOPIC_WORDS])) not in known:
+            known.append(slug)
+    return known
+
+
+def stage1(rows: list[dict], out_root: Path, exclude: set[str], max_s: int | None = None) -> list[dict]:
+    """Stage 1 (code, no LLM): `sources.prefilter` over the merged candidate rows — exposure from
+    events + vault + local artifacts + `exclude` (YT history/library), rules.md, duration bounds.
+    A currently disputed video (feedback.effective_state) overrides every exclusion and stays
+    rankable. Extra row keys survive."""
+    vault = out_root / KB_DIR
+    rules = (vault / 'rules.md').read_text() if (vault / 'rules.md').is_file() else ''
+    allow = disputed(out_root)
+    exposure = (set(exclude) | exposure_ids(out_root)) - allow
+    cands = [
+        sources.Candidate(
+            id=r['id'],
+            title=r.get('title') or r['id'],
+            channel=r.get('channel'),
+            url=r.get('url') or '',
+            duration=r.get('duration'),
+            source=','.join(r.get('sources') or []),
+            evidence=r.get('evidence'),
+        )
+        for r in rows
+    ]
+    reasons: Counter[str] = Counter()
+    kept = {
+        c.id for c in sources.prefilter(cands, vault, exposure, rules, set(), max_s=max_s, allow=allow, reasons=reasons)
+    }
+    out = [r for r in rows if r['id'] in kept]
+    log.info('stage 1: %d of %d candidates kept; drops: %s', len(out), len(rows), dict(reasons))
+    return out
+
+
+def _bucket_keys(row: dict) -> tuple[str, list[str]]:
+    """(topic bucket, source buckets) a row counts towards; sources use their tag prefix
+    (`rss:x` -> `rss`, `research:claude` -> `research`, `trend-BY:y` -> `trend-BY`)."""
+    topic = str(row.get('topic') or '')
+    sources_ = sorted({str(src).split(':', 1)[0] for src in row.get('sources') or []}) or ['']
+    return topic, sources_
+
+
+def pick(
+    ranked: list[dict],
+    hours: float = 5.0,
+    explore: float = 0.15,
+    default_s: int = UNKNOWN_DURATION_S,
+    max_per_channel: int | None = 2,
+    long_share: float = 0.4,
+) -> list[dict]:
+    """Fill an hours budget with `explore` of it reserved for explore/off-profile picks (unused
+    reserve flows back) and at most `max_per_channel` items per channel (None/0 = no cap).
+    Diversity: each pass takes the best-priority candidate that still fits from the least
+    represented topic / source family / duration-bin bucket, so a queue is not three videos from
+    one feed on one topic, nor five hour-long podcasts; items longer than an hour may together take
+    at most `long_share` of the budget (so one 2-hour talk cannot eat half the queue); when only
+    one bucket is left this is plain best-by-priority first fit. Returns every row,
+    in priority order, with `summarize` (chosen) and `explore` set."""
+    budget = hours * 3600
+    reserve = budget * max(0.0, min(1.0, explore))
+    rows = sorted(({**r, 'summarize': False} for r in ranked), key=_prio)
+    for r in rows:
+        r['explore'] = bool(r.get('explore')) or bool(EXPLORE_TAGS & set(r.get('reason_tags') or []))
+    by_channel: Counter[str] = Counter()
+    by_topic: Counter[str] = Counter()
+    by_source: Counter[str] = Counter()
+    by_bin: Counter[str] = Counter()
+    long_left = budget * max(0.0, min(1.0, long_share))
+
+    def represented(r: dict) -> int:
+        topic, srcs = _bucket_keys(r)
+        return (
+            by_topic[topic] + min(by_source[src] for src in srcs) + by_bin[duration_bin(r.get('duration'), default_s)]
+        )
+
+    def choose(r: dict) -> None:
+        r['summarize'] = True
+        topic, srcs = _bucket_keys(r)
+        by_topic[topic] += 1
+        by_bin[duration_bin(r.get('duration'), default_s)] += 1
+        if _is_long(r):
+            nonlocal long_left
+            long_left -= r.get('duration') or default_s
+        for src in srcs:
+            by_source[src] += 1
+        if r.get('channel'):
+            by_channel[str(r['channel'])] += 1
+
+    def fill(pool: list[dict], limit: float) -> float:
+        while True:
+            fits = [
+                r
+                for r in pool
+                if not r['summarize']
+                and (r.get('duration') or default_s) <= limit
+                and (not _is_long(r) or (r.get('duration') or default_s) <= long_left)
+                and not (max_per_channel and r.get('channel') and by_channel[str(r['channel'])] >= max_per_channel)
+            ]
+            if not fits:
+                return limit
+            best = min(fits, key=lambda r: (represented(r), _prio(r)))  # pool is priority-sorted: stable
+            choose(best)
+            limit -= best.get('duration') or default_s
+
+    def _is_long(r: dict) -> bool:
+        return duration_bin(r.get('duration'), default_s) == DURATION_BINS[-1][1]
+
+    main = [r for r in rows if not r['explore']]
+    left = fill(main, budget - reserve)
+    left = fill([r for r in rows if r['explore']], reserve + left)
+    fill(main, left)
+    log.info('picked %d of %d; diversity: %s', sum(r['summarize'] for r in rows), len(rows), diversity_line(rows))
+    return rows
+
+
+def diversity(picks: list[dict]) -> dict[str, int]:
+    """Distinct channels / topics / source families among the chosen (`summarize`) picks."""
+    chosen = [p for p in picks if p.get('summarize')]
+    return {
+        'channels': len({str(p['channel']) for p in chosen if p.get('channel')}),
+        'topics': len({_bucket_keys(p)[0] for p in chosen if _bucket_keys(p)[0]}),
+        'sources': len({src for p in chosen for src in _bucket_keys(p)[1] if src}),
+    }
+
+
+def diversity_line(picks: list[dict]) -> str:
+    d = diversity(picks)
+    return f'{d["channels"]} channels, {d["topics"]} topics, {d["sources"]} sources'
+
+
+DURATION_BINS = ((15, '<15'), (30, '15-30'), (60, '30-60'), (10**9, '60+'))
+
+
+def duration_bin(seconds: int | None, default_s: int = UNKNOWN_DURATION_S) -> str:
+    """Upper bounds inclusive: exactly 60 min is still `30-60`; `60+` means longer than an hour."""
+    mins = (seconds or default_s) / 60
+    return next(label for top, label in DURATION_BINS if mins <= top)
+
+
+def variety(picks: list[dict], default_s: int = UNKNOWN_DURATION_S) -> dict:
+    """Measurable spread of the chosen (`summarize`) picks: count, minutes, the `diversity` counts,
+    the biggest share one channel / topic / source family takes, the duration mix and how many
+    picks each source family contributed (a pick from `ytrec,rss:x` counts for both)."""
+    chosen = [p for p in picks if p.get('summarize')]
+    channels: Counter[str] = Counter(str(p['channel']) for p in chosen if p.get('channel'))
+    topics: Counter[str] = Counter(_bucket_keys(p)[0] for p in chosen if _bucket_keys(p)[0])
+    families: Counter[str] = Counter(src for p in chosen for src in _bucket_keys(p)[1] if src)
+    n = len(chosen)
+    share = lambda c: round(max(c.values()) / n, 2) if c and n else 0.0  # noqa: E731
+    return {
+        'picks': n,
+        'minutes': sum((p.get('duration') or default_s) for p in chosen) // 60,
+        **diversity(picks),
+        'max_channel_share': share(channels),
+        'max_topic_share': share(topics),
+        'max_source_share': share(families),
+        'durations': {
+            label: sum(duration_bin(p.get('duration'), default_s) == label for p in chosen)
+            for _, label in DURATION_BINS
+        },
+        'by_source': dict(families.most_common()),
+    }
+
+
+CURATOR_KEYS = (
+    'channel',
+    'view_count',
+    'upload_date',
+    'duration',
+    'reason',
+    'priority',
+    'sources',
+    'trend',
+    'evidence',
+    'topic',
+    'reason_tags',
+    'explore',
+    'links',
+)
 VERDICTS = ('keep', 'boost', 'demote', 'skip')
 
 
@@ -326,10 +754,43 @@ def _titles(out_root: Path) -> dict[str, str]:
     return titles
 
 
-def assess_pick(run_dir: Path, pick: dict, profile: str, out_root: Path) -> dict | None:
-    """Second look once summary.html exists: one small claude step that turns the
-    TL;DR + listener profile + recent feedback into {verdict, priority, reason},
-    stored in curator.json as `assessed`. Cached (skipped) once present; never raises."""
+def disputed_overlaps(out_root: Path, events: list[dict] | None = None) -> set[str]:
+    """Wikilink targets a `dispute` event has vouched for: the disputed video itself plus every
+    overlap its own assessment named. A later skip resting only on these is not honoured."""
+    events = load_events(out_root) if events is None else events
+    disputed = {e['video'] for e in events if e.get('type') == 'dispute' and isinstance(e.get('video'), str)}
+    out: set[str] = set()
+    for vid in disputed:
+        out.add(f'videos/{vid}')
+        for d in (*out_root.glob(f'agents/*/{vid}'), *out_root.glob(f'agents/*/{vid}-*')):
+            assessed = kb._read_json(d / 'curator.json').get('assessed')
+            if isinstance(assessed, dict):
+                out.update(t for t in assessed.get('overlaps') or [] if isinstance(t, str))
+    return out
+
+
+def overlap_claims(
+    library: dict[str, dict], topic: str | None, exclude: str, channel: str | None = None, k: int = OVERLAP_VIDEOS
+) -> str:
+    """Key claims of up to k other local videos (`kb.load_videos`) sharing the topic (then the
+    channel, then the most recent ones), each under its wikilink, for the assess prompt."""
+    videos = [v for v in library.values() if v['id'] != exclude and v['claims']]
+    videos.sort(key=lambda v: v['published'] or '', reverse=True)
+    same_topic = [v for v in videos if topic and topic in v['topics']]
+    same_channel = [v for v in videos if channel and v['channel'] == channel and v not in same_topic]
+    rest = [v for v in videos if v not in same_topic and v not in same_channel]
+    blocks = []
+    for v in (same_topic + same_channel + rest)[:k]:
+        lines = [f'[[videos/{v["id"]}]] — {v["title"]}', *(f'  - {c["text"]}' for c in v['claims'][:6])]
+        blocks.append('\n'.join(lines))
+    return '\n'.join(blocks)
+
+
+def assess_pick(run_dir: Path, pick: dict, profile: str, out_root: Path, agent_cmd: str | None = None) -> dict | None:
+    """Second look once summary.html exists: one small claude step over the vault context, the TL;DR,
+    the claims of overlapping local videos and recent feedback -> {verdict, priority, reason,
+    reason_tags, overlaps, ts}, stored in curator.json as `assessed`. A skip resting only on
+    disputed overlaps becomes keep. Cached once present; never raises."""
     summary = _summary_for(run_dir, pick['id'])
     if summary is None:
         return None
@@ -339,30 +800,48 @@ def assess_pick(run_dir: Path, pick: dict, profile: str, out_root: Path) -> dict
         return curator['assessed']
     try:
         events = load_events(out_root)
+        disputed = disputed_overlaps(out_root, events)
+        library = kb.load_videos(out_root)
+        topic = pick.get('topic')
         prompt = (
             (PROMPTS / 'assess.md')
             .read_text()
             .format(
-                profile=profile,
+                context=kb.context(out_root, 'assess', [topic] if topic else None) or '(empty knowledge base)',
+                profile=profile or '(none)',
                 title=pick.get('title') or pick['id'],
                 channel=pick.get('channel') or '?',
+                topic=topic or '?',
+                sources=','.join(pick.get('sources') or []) or '?',
+                evidence=pick.get('evidence') or '-',
                 priority=pick.get('priority'),
                 reason=pick.get('reason') or '',
+                reason_tags=', '.join(pick.get('reason_tags') or []) or '-',
                 tldr=tldr_of(summary, 1500) or '(empty summary)',
+                overlaps=overlap_claims(library, topic, pick['id'], pick.get('channel')) or '(none)',
+                disputed='\n'.join(f'- [[{t}]]' for t in sorted(disputed)) or '(none)',
                 history='\n'.join(history_lines(events, _titles(out_root))) or '(none yet)',
+                tags=', '.join(ASSESS_TAGS),
             )
         )
-        raw = json.loads(_claude_file(prompt, summary.parent / 'assess.json', timeout=300))
+        raw = json.loads(_claude_file(prompt, summary.parent / 'assess.json', timeout=300, agent_cmd=agent_cmd))
         verdict = raw.get('verdict')
         if verdict not in VERDICTS:
             raise ValueError(f'bad verdict {verdict!r}')
         priority = raw.get('priority')
         if not isinstance(priority, int):
             priority = pick.get('priority')
+        reason = str(raw.get('reason') or '')
+        overlaps = [t for t in _links(raw.get('overlaps')) if t.removeprefix('videos/') in library]
+        if verdict == 'skip' and (f'videos/{pick["id"]}' in disputed or (overlaps and set(overlaps) <= disputed)):
+            verdict, priority = 'keep', pick.get('priority')
+            reason = f'{reason} (skip not applied: overlap disputed earlier)'.strip()
         assessed = {
             'verdict': verdict,
             'priority': priority,
-            'reason': str(raw.get('reason') or ''),
+            'reason': reason,
+            'reason_tags': _tags(raw.get('reason_tags'), ASSESS_TAGS),
+            'overlaps': overlaps,
             'ts': datetime.now(UTC).isoformat(timespec='seconds'),
         }
     except Exception:
@@ -378,8 +857,25 @@ def _prio(pick: dict) -> tuple[bool, int]:
     return (pick.get('priority') is None, pick.get('priority') or 0)
 
 
+PICK_KEYS = ('id', 'priority', 'reason', 'topic', 'reason_tags', 'links', 'explore', 'summarize')
+
+
+def save_picks(run_dir: Path, picks: list[dict]) -> None:
+    """picks.json: the ranker's rows plus the picker's `explore`/`summarize` (candidate metadata stays
+    in the candidates_*.json caches)."""
+    rows = [{k: p.get(k) for k in PICK_KEYS if k in p} for p in picks]
+    (run_dir / 'picks.json').write_text(json.dumps(rows, ensure_ascii=False, indent=1))
+
+
 def summarize_picks(
-    run_dir: Path, picks: list[dict], n: int, *, out_root: Path | None = None, profile: str = '', **opts: object
+    run_dir: Path,
+    picks: list[dict],
+    n: int,
+    *,
+    out_root: Path | None = None,
+    profile: str = '',
+    agent_cmd: str | None = None,
+    **opts: object,
 ) -> None:
     """Audio first, assess after summary: download the audio of every pick (fast, so the
     phone can fetch it at once), then transcribe+summarize in priority order and run the
@@ -400,7 +896,7 @@ def summarize_picks(
         except Exception:
             log.exception('failed: %s', p['url'])
         write_curator(run_dir, p)
-        assess_pick(run_dir, p, profile, out_root)
+        assess_pick(run_dir, p, profile, out_root, agent_cmd=agent_cmd)
 
 
 # ---------------------------------------------------------------------- digest
@@ -411,17 +907,36 @@ def _summary_for(run_dir: Path, vid: str) -> Path | None:
     return None
 
 
-def write_digest(run_dir: Path, today: datetime, profile: str, topics: list[dict], picks: list[dict], geo: str) -> Path:
+def _tag_html(p: dict) -> str:
+    e = html.escape
+    bits = [f'<span class="tag">{e(t)}</span>' for t in p.get('reason_tags') or []]
+    if p.get('explore'):
+        bits.append('<span class="tag explore">explore</span>')
+    return ' '.join(bits)
+
+
+def write_digest(
+    run_dir: Path,
+    today: datetime,
+    profile: str,
+    topics: list[dict],
+    picks: list[dict],
+    geo: str,
+    proposed_rules: list[str] | None = None,
+) -> Path:
     e = html.escape
     rows = []
     for p in picks:
         summary = _summary_for(run_dir, p['id'])
         link = f'<a href="{e(summary.relative_to(run_dir).as_posix())}">summary</a> · ' if summary else ''
         mins = (p.get('duration') or 0) // 60
+        links = ' '.join(f'<code>[[{e(t)}]]</code>' for t in p.get('links') or [])
         rows.append(
             f'<tr><td>{p["priority"]}</td><td><a href="{e(p["url"])}">{e(p["title"])}</a><br>'
             f'<small>{e(p.get("channel") or "")} · {p.get("upload_date")} · {mins} min · {p.get("view_count")} views · '
-            f'{e(",".join(p["sources"]))}</small></td><td>{e(p.get("reason", ""))}</td>'
+            f'{e(",".join(p["sources"]))}</small></td>'
+            f'<td>{e(p.get("topic") or "")}<br>{_tag_html(p)}</td>'
+            f'<td>{e(p.get("reason", ""))}{"<br><small>" + links + "</small>" if links else ""}</td>'
             f'<td>{link}<a href="{e(p["url"])}">▶</a></td></tr>'
         )
     summarized = []
@@ -431,13 +946,22 @@ def write_digest(run_dir: Path, today: datetime, profile: str, topics: list[dict
             rel = e(summary.relative_to(run_dir).as_posix())
             summarized.append(
                 f'<section><h3>{e(p["title"])}</h3>'
-                f'<p class="sub">{e(p.get("channel") or "")} · {p.get("upload_date")} · '
-                f'<a href="{rel}">full summary</a> · <a href="{e(p["url"])}">video</a></p>'
+                f'<p class="sub">{e(p.get("channel") or "")} · {p.get("upload_date")} · {e(p.get("topic") or "")} '
+                f'{_tag_html(p)} · <a href="{rel}">full summary</a> · <a href="{e(p["url"])}">video</a></p>'
                 f'<p>{e(tldr_of(summary, 1500))}</p></section>'
             )
+    asked = [
+        p for p in picks if 'asked' in (p.get('reason_tags') or []) or str(p.get('reason_tag', '')).startswith('ask:')
+    ]
+    asks_html = ''.join(
+        f'<li><a href="{e(p["url"])}">{e(p["title"])}</a> <small>{e(p.get("reason_tag") or "")}</small></li>'
+        for p in asked
+    )
     trend_list = ''.join(
         f'<li>{e(t["topic"])} <small>({e(t["traffic"] or "")}; {e(t["news"])})</small></li>' for t in topics
     )
+    rules_html = ''.join(f'<li><code>{e(r).replace(chr(10), "<br>")}</code></li>' for r in proposed_rules or [])
+    chosen = sum(1 for p in picks if p.get('summarize'))
     page = f"""<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Digest {today:%Y-%m-%d}</title>
@@ -445,16 +969,25 @@ def write_digest(run_dir: Path, today: datetime, profile: str, topics: list[dict
 table{{border-collapse:collapse;width:100%;font-size:.9rem}}
 td,th{{border:1px solid #ddd;padding:.4rem;vertical-align:top}}
 .sub{{color:#777;font-size:.85rem}}pre{{white-space:pre-wrap;background:#f5f5f5;padding:1rem;border-radius:6px}}
+.tag{{display:inline-block;font-size:.75rem;padding:0 .4em;border-radius:.6em;background:#eef;color:#336;margin:1px}}
+.tag.explore{{background:#ffe9c7;color:#7a4b00}}
 section{{border-top:1px solid #eee;padding:.5rem 0}}details{{margin:1rem 0}}</style>
 <h1>Listening digest — {today:%Y-%m-%d}</h1>
-<p class="sub">Run <code>{e(run_dir.name)}</code> · {len(picks)} suggestions, {len(summarized)} summarized ·
-sources: YouTube recommended + subscriptions, Google Trends {e(geo)} → YouTube search via {e(geo)} exit IP.</p>
+<p class="sub">Run <code>{e(run_dir.name)}</code> · {len(picks)} suggestions, {chosen} in today's budget,
+{len(summarized)} summarized · sources: YouTube recommended + subscriptions, RSS/trusted channels, research notes,
+Google Trends {e(geo)}.</p>
+<p class="sub">Diversity of today's budget: {e(diversity_line(picks))}.</p>
 <details><summary>Scope of interest (derived from history + local summaries)</summary><pre>{e(profile)}</pre></details>
 <details><summary>Trending topics in {e(geo)} today ({len(topics)})</summary><ul>{trend_list}</ul></details>
+{'<h2>From your asks</h2><ul>' + asks_html + '</ul>' if asks_html else ''}
 <h2>Summarized today</h2>
 {''.join(summarized) or '<p class="sub">none</p>'}
 <h2>All suggestions, by priority</h2>
-<table><tr><th>#</th><th>Video</th><th>Why</th><th></th></tr>{''.join(rows)}</table>
+<table><tr><th>#</th><th>Video</th><th>Topic · tags</th><th>Why</th><th></th></tr>{''.join(rows)}</table>
+<h2>Proposed rules</h2>
+<p class="sub">Learned from your tags and ratings; never applied automatically — copy a line into
+<code>out/kb/rules.md</code> to confirm.</p>
+{'<ul>' + rules_html + '</ul>' if rules_html else '<p class="sub">none yet</p>'}
 </html>"""
     out = run_dir / 'digest.html'
     out.write_text(page)
@@ -462,7 +995,7 @@ sources: YouTube recommended + subscriptions, Google Trends {e(geo)} → YouTube
 
 
 # ------------------------------------------------------------------------ main
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog='vsum-recommend', description='Simplest recommender: profile, fresh candidates, rank, summarize, digest.'
     )
@@ -475,15 +1008,39 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get('VSUM_PROXY'),
         help='socks5h://… proxy for region search (default: $VSUM_PROXY)',
     )
-    ap.add_argument('--rec', type=int, default=60, help='items from :ytrec (default 60)')
-    ap.add_argument('--subs', type=int, default=30, help='items from :ytsubs (default 30)')
+    ap.add_argument('--rec', type=int, default=100, help='items from :ytrec (default 100)')
+    ap.add_argument('--subs', type=int, default=60, help='items from :ytsubs (default 60)')
     ap.add_argument('--per-topic', type=int, default=6, help='search results per trend topic (default 6)')
     ap.add_argument(
-        '--summarize', type=int, default=5, help='how many top picks to run through the pipeline (0 = none)'
+        '--search-areas',
+        type=int,
+        default=6,
+        help='profile interest areas searched on YouTube (this week, newest first; default 6, 0 = off)',
     )
+    ap.add_argument(
+        '--summarize',
+        type=int,
+        default=None,
+        help='cap on picks run through the pipeline (default: everything inside the hours budget; 0 = none)',
+    )
+    ap.add_argument('--hours', type=float, default=5.0, help='listening budget the picker fills (default 5.0)')
+    ap.add_argument('--explore', type=float, default=0.15, help='share of the budget for explore picks (0.15)')
+    ap.add_argument(
+        '--max-per-channel',
+        type=int,
+        default=2,
+        help='cap on picks from one channel in the budget (default 2, 0 = off)',
+    )
+    ap.add_argument('--max-minutes', type=int, default=240, help='stage-1 upper duration bound (default 240)')
+    ap.add_argument('--batch', type=int, default=DEFAULT_BATCH, help='candidates per ranking call (default 30)')
+    ap.add_argument('--agent-cmd', default=None, help='command replacing `claude -p` for rank/assess (stdin prompt)')
     ap.add_argument('--whisper-device', default='cuda')
     ap.add_argument('--whisper-model', default='large-v3-turbo')
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     logging.basicConfig(
         level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s', datefmt='%H:%M:%S'
     )
@@ -500,22 +1057,51 @@ def main(argv: list[str] | None = None) -> int:
 
     personal = personal_candidates(run_dir, exclude, args.days, today, args.rec, args.subs)
     topics, region = region_candidates(run_dir, args.geo, args.proxy, exclude, args.days, today, args.per_topic)
-    log.info('candidates: %d personal, %d %s', len(personal), len(region), args.geo)
+    try:
+        extra = extra_candidates(run_dir, args.out, exclude, args.days, today, profile, args.search_areas)
+    except Exception:
+        log.exception('feeds/research candidates failed (continuing without them)')
+        extra = []
+    log.info('candidates: %d personal, %d feeds/research, %d %s', len(personal), len(extra), len(region), args.geo)
+    cands = stage1(_merge(personal + extra + region), args.out, exclude, max_s=args.max_minutes * 60)
 
-    picks = rank(run_dir, profile, personal, region, args.geo, args.summarize)
-    if args.summarize:
+    known_topics = seed_topics(args.out, profile)
+    context_text = kb.context(args.out, 'rank', known_topics) + f'\n## Listener profile (YouTube history)\n{profile}\n'
+    ranked = rank(
+        run_dir,
+        context_text,
+        cands,
+        args.geo,
+        known_topics=known_topics,
+        batch_size=args.batch,
+        agent_cmd=args.agent_cmd,
+    )
+    picks = pick(ranked, args.hours, args.explore, max_per_channel=args.max_per_channel)
+    save_picks(run_dir, picks)
+    if args.summarize != 0:
         summarize_picks(
             run_dir,
             picks,
-            args.summarize,
+            args.summarize or len(picks),
             out_root=args.out,
             profile=profile,
+            agent_cmd=args.agent_cmd,
             whisper_device=args.whisper_device,
             whisper_model=args.whisper_model,
         )
     for p in picks:
         write_curator(run_dir, p)
-    digest = write_digest(run_dir, today, profile, topics, picks, args.geo)
+    from video_summarizer import evaluate
+
+    digest = write_digest(
+        run_dir,
+        today,
+        profile,
+        topics,
+        picks,
+        args.geo,
+        proposed_rules=evaluate.propose_rules(evaluate.load_rows(args.out)),
+    )
     print(digest)
     return 0
 

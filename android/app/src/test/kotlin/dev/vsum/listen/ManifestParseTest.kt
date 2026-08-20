@@ -87,4 +87,23 @@ class ManifestParseTest {
     fun ignoresUnknownKeys() {
         assertEquals(1, parseManifest("""[{"id":"x","path":"p","run":"r","title":"t","audio_url":"a","transcript_url":"b","summary_url":"c","extra":1}]""").size)
     }
+
+    @Test
+    fun explainabilityListsParseAndDefaultToEmpty() {
+        val x = parseManifest("""[{"id":"x","path":"p","run":"r","title":"t","audio_url":"a","transcript_url":"b","summary_url":"c",
+            "reason_tags":["ask:rust","fresh"],"assess_tags":["overlap","second-hand"],"overlaps":["[[videos/abc]]","videos/def"],"links":["topics/rust"]}]""")[0]
+        assertEquals(listOf("ask:rust", "fresh"), x.reasonTags)
+        assertEquals(listOf("overlap", "second-hand"), x.assessTags)
+        assertEquals(listOf("[[videos/abc]]", "videos/def"), x.overlaps)
+        assertEquals(listOf("topics/rust"), x.links)
+        val absent = parseManifest(json)[0]
+        assertEquals(emptyList<String>(), absent.reasonTags)
+        assertEquals(emptyList<String>(), absent.assessTags)
+        assertEquals(emptyList<String>(), absent.overlaps)
+        assertEquals(emptyList<String>(), absent.links)
+        val nulls = parseManifest("""[{"id":"x","path":"p","run":"r","title":"t","audio_url":"a","transcript_url":"b","summary_url":"c",
+            "reason_tags":null,"assess_tags":null,"overlaps":null,"links":null}]""")[0]
+        assertEquals(emptyList<String>(), nulls.reasonTags)
+        assertEquals(emptyList<String>(), nulls.links)
+    }
 }

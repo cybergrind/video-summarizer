@@ -34,6 +34,22 @@ by YouTube within weeks.
 uv sync
 ```
 
+### Commands at a glance
+
+| command | what it does | details |
+|---|---|---|
+| `vsum <url>` | download → transcribe → summarize one video (+ `claims.json`) | **Usage** |
+| `vsum-web` | FastAPI web UI + the phone API (`/api/manifest`, `/api/feedback/*`) | **Web UI**, **Feedback** |
+| `vsum-recommend` | the curator: candidates → stage-1 filter → LLM ranking → picker → audio-first summaries → assessment → digest | **Curator and listen queue** |
+| `vsum-kb rebuild\|show\|context` | derive the markdown vault `out/kb/` from events + artifacts | **Knowledge base** |
+| `vsum-claims backfill\|show` | key claims / references for runs summarized before claims existed | **Claims** |
+| `vsum-research questions\|run` | form questions from the vault, run claude / pi (Kimi K3) / codex, write research notes | **Research and feed sources** |
+| `vsum-eval` | replay runs against your feedback: Spearman, top-5, per-source precision, proposed rules | **Evaluation** |
+
+The Android app in `android/` (see `android/README.md`) is the listening client:
+offline queue, background playback, and every kind of feedback (rating, tags,
+positioned text and voice notes, asks, disputes).
+
 ### GPU vs CPU
 
 Transcription runs on the **GPU by default** (`--whisper-device cuda`). The CUDA 12
@@ -62,6 +78,7 @@ out/<video-id>-<title-slug>/
   transcript.json   # whisper segments (start, end, text)
   transcript.txt    # human-readable, with [mm:ss] timestamps
   summary.html      # the final summary  ← open this
+  claims.json       # 5–10 key claims (news|evergreen) + references, for the knowledge base
 ```
 
 ### Options
@@ -95,6 +112,25 @@ Re-running is cheap: each stage skips work whose artifact already exists. Use
 - **Full** — the complete transcript, split into readable sections with the most
   important phrases emphasized.
 
+### Claims
+
+After each summary a second, small `claude -p` call reads the transcript (head
+and tail, ≤40 KB) plus the summary and writes `claims.json`:
+
+```json
+{"claims": [{"text": "...", "kind": "news" | "evergreen"}],
+ "references": [{"kind": "talk" | "person" | "paper" | "url" | "video", "text": "...", "url": "..." | null}],
+ "lang": "en"}
+```
+
+A failure here is logged and never fails the summary. Prompt:
+`video_summarizer/claims_prompt.md`. For runs summarized before this existed:
+
+```bash
+uv run vsum-claims backfill [--out out] [--limit N] [--force]   # newest first, skips dirs that already have claims.json
+uv run vsum-claims show out/<run-dir>
+```
+
 ## Web UI
 
 A FastAPI app with a two-pane browser over everything under `out/`:
@@ -119,35 +155,276 @@ uv run vsum-web --port 9000 --out ./out
   your place; the tree refreshes every 5 s without losing the selection.
 
 API: `GET /api/nav` (the tree), `GET /api/ls?path=` (safe file listing),
-`GET/POST /api/videos`, `POST /api/videos/{id}/retry`, `DELETE /api/videos/{id}`,
-`GET /api/manifest` + `POST /api/feedback/events` (phone sync, see below).
+`GET/POST /api/videos`, `POST /api/videos/{id}/retry`, `DELETE /api/videos/{id}`
+(delete/retry act only on real video directories — `feedback/`, `kb/`, `agents/`,
+`eval/` and anything without `meta.json`/`summary.html` answer 404),
+`GET /api/manifest` + `GET/POST /api/feedback/events` + `POST /api/feedback/audio`
+(phone sync, see **Feedback** below).
 Files are served read-only under `/out/`.
 
 ## Curator and listen queue
 
 `vsum-recommend` builds a daily listening digest: it reads your YouTube history
 and local summaries into `profile.md`, collects fresh candidates
-(`:ytrec`, `:ytsubs`, Google-Trends topics for `--geo`), ranks them with
-`claude -p` (`recommend_prompts/rank.md`), downloads audio for **all** picks
-first, then transcribes/summarizes them in priority order and finally runs an
-**assessment** step per summary (`recommend_prompts/assess.md`) that can
-`boost`, `demote`, `keep` or `skip` an item based on its content and on what
-you already listened to or rated. Everything is cached per run directory:
+(`:ytrec`, `:ytsubs`, Google-Trends topics for `--geo`, RSS/trusted channels,
+research notes), and ranks them in two stages:
+
+1. **Stage 1 (code)** — `sources.prefilter`: drops everything you were already
+   exposed to (events, vault, local artifacts), `rules.md` blocks, and items
+   outside the duration bounds (`--max-minutes`, default 240).
+2. **Stage 2 (LLM)** — `claude -p` over `recommend_prompts/rank.md` with the
+   vault context (`vsum-kb context --for rank`: rules first, profile, topic
+   notes with examples, open asks) plus the history profile, in batches of
+   `--batch` (30) candidates merged by priority. Every pick gets a canonical
+   `topic` slug (existing `kb/topics/*.md` slugs are reused), 1–3 `reason_tags`
+   from a controlled list (`matches-profile`, `trusted-channel`, `asked`,
+   `research-agreed`, `explore`, `off-profile`, `significant-news`,
+   `likely-clickbait`, `second-hand`, `below-level`), a one-line `reason` and
+   optional vault `links`.
+
+The **picker** then fills an hours budget (`--hours`, default 5.0) by priority
+— unknown durations count as 20 min, an item that does not fit is skipped so a
+shorter one further down can still make it — and reserves `--explore` (0.15)
+of the budget for picks tagged `explore`/`off-profile`. Two diversity rules keep
+a queue from being three videos of one feed on one topic: at most
+`--max-per-channel` (default 2, `0` = off) picks per channel, and each pass
+takes the best-priority candidate that still fits from the least-represented
+topic / source-family / duration-bin bucket (falls back to plain best-by-priority
+once a single bucket is left), and long items may take at most `long_share`
+(0.4) of the budget, so one 135-minute talk cannot eat half the queue. The log
+and the digest report a "diversity" line (distinct channels / topics / sources
+and the duration mix in the budget). Candidate volume is set by `--rec` (100
+from `:ytrec`), `--subs` (60 from `:ytsubs`), `--per-topic` (6 per trend topic)
+and `--search-areas` (6 profile interest areas searched on YouTube, `0` = off);
+ranking batches run in parallel and a batch that times out is retried once,
+then skipped, so one slow call no longer kills the run. Picks inside the budget
+get audio downloaded first, then transcript/summary in priority order, then an
+**assessment** step per summary (`recommend_prompts/assess.md`): vault
+context, the TL;DR, the key claims of your local videos on the same topic, and
+your recent feedback turn into `boost`/`keep`/`demote`/`skip` with
+`reason_tags` and `overlaps` (wikilinks of the videos it re-tells). A skip
+resting only on overlaps you `dispute`d earlier is not applied. Everything is
+cached per run directory:
 
 ```bash
-uv run vsum-recommend --summarize 14                      # new run out/agents/<date>-<hex>/
-uv run vsum-recommend --run out/agents/2026-08-20-d529 --summarize 14   # resume
+uv run vsum-recommend                                        # new run out/agents/<date>-<hex>/
+uv run vsum-recommend --run out/agents/2026-08-20-d529       # resume
+uv run vsum-recommend --hours 2 --explore 0.1 --summarize 5  # smaller budget, cap the pipeline at 5
 VSUM_PROXY='socks5h://user:pass@host:port' uv run vsum-recommend        # region search via proxy
 ```
 
 Each pick lives in `out/agents/<run>/<id>-<slug>/` with the usual artifacts
-plus `curator.json` (`priority`, `channel`, `reason`, `assessed{verdict,
-priority, reason}`). `GET /api/manifest` lists every item that has audio
-(summarized or not) with its effective priority and verdict, minus items you
-finished or skipped; the Android app in `android/` syncs from it and posts
-`progress / finished / skip / rating / note` events to
-`POST /api/feedback/events` (stored in `out/feedback/events.jsonl`). See
-`android/README.md` and `guides/listen-queue-plan.html` for the design.
+plus `curator.json` (`priority`, `channel`, `reason`, `topic`, `reason_tags`,
+`explore`, `links`, `sources`, `evidence`, `assessed{verdict, priority,
+reason, reason_tags, overlaps}`); `picks.json` carries the same ranker fields
+plus `summarize`. `GET /api/manifest` lists every item that has audio
+(summarized or not) with its effective priority, verdict, `topic`,
+`reason_tags`, `links` (the ranker's vault evidence), `explore`, `assess_tags`
+and `overlaps`, minus items you finished or skipped (a later `dispute` brings an
+item back; see **Feedback**); the Android app in `android/` syncs from it and posts
+feedback events (see below). The digest (`digest.html`) shows topic and tags
+per pick, a "From your asks" section and **proposed rules** (see below). See `android/README.md`,
+`guides/listen-queue-plan.html` and `guides/discovery-design.html` for the design.
+
+## Feedback
+
+Humans and devices only ever **append events**; everything derived (the
+`out/kb/` vault, manifest positions, retirement) is rebuilt from them. Events
+live in `out/feedback/events.jsonl`, one JSON object per line, deduped by `id`
+(re-posting is idempotent); the server adds `received`.
+
+Common fields: `id` (client uuid), `ts` (ISO-8601, validated; compared as UTC
+instants, equal instants keep file order), `video` (YouTube id), `device`,
+`type`. Optional fields may be sent as `null`; numbers must be finite.
+
+All derived state comes from **one fold** (`feedback.effective_state`): per
+video, the latest of `finished` / `skip` / `dispute` decides retirement — a
+`dispute` un-retires and marks the video `disputed` (the vault note gets
+`exposure: disputed`, `disputed: true`); the manifest, stage-1 exposure
+(`vsum-recommend`, `vsum-research`), the evaluation and the vault all read it,
+so a disputed video stays rankable even if it is in your YouTube history, your
+local `out/`, or an older vault note. A later `skip`/`finished` retires it
+again.
+
+| type         | fields beyond the common ones                                   | effect |
+|--------------|-----------------------------------------------------------------|--------|
+| `downloaded` | —                                                               | — |
+| `progress`   | `pos_s` (number)                                                | manifest `position_s` |
+| `finished`   | —                                                               | retires the item from the manifest |
+| `skip`       | —                                                               | retires the item from the manifest |
+| `rating`     | `value` (int 1–10)                                              | assess history |
+| `note`       | `text`, optional `position_s` (number ≥ 0)                      | manifest `notes`, assess history |
+| `audio_note` | `audio_path`, `text` (transcript), `position_s`, `lang`         | written by the server, see below |
+| `ask`        | `text`; `video` optional/null (home-screen asks); optional `audio_path`, `lang` when recorded as audio (see below) | assess history, `kb/asks/` |
+| `ask_done` / `ask_reopen` | `ask` (id of the ask event); `video` optional/null      | resolves / reopens the ask in `kb/asks/` |
+| `dispute`    | `verdict` (e.g. `skip`, `demote`), optional `text`              | **un-retires** the video (latest of finished/skip/dispute wins), logged as a counter-example |
+| `tag`        | `tag` ∈ `clickbait` `too-basic` `already-knew` `great-author` `more-like-this` | assess history |
+
+- `POST /api/feedback/events` — JSON array of events → `{"accepted": [ids]}`;
+  `422` with a reason if any event is malformed (nothing is stored then).
+- `GET /api/feedback/events[?video=<id>]` — the log (optionally one video), so
+  the app can show audio-note transcripts back.
+- `POST /api/feedback/audio` — **multipart** voice clip: form fields `device`,
+  optional `kind` (`note`, the default, or `ask`), `video`, `position_s`
+  (seconds, ≥ 0), optional `ts` and `id` (client uuid, makes retries
+  idempotent), and file part `audio` (`.m4a`/`.ogg`/`.wav`, or
+  `audio/mp4|ogg|wav` content type; ≤ 25 MB, else `413`; other content `415`).
+  `kind=note` requires `video` and `position_s` and appends an `audio_note`
+  event; `kind=ask` records a spoken ask — `video` may be absent/empty (an ask
+  not tied to an item) or set, `position_s` is ignored — and appends an `ask`
+  event with `text` (transcript), `audio_path` and `lang`. Any other `kind` is
+  `422`. Replies `202 {"id", "status": "accepted", "audio_path"}` at once; the
+  clip is stored as `out/feedback/audio/<uuid>.<ext>`, transcribed in the
+  background on the same whisper path as the pipeline
+  (`--whisper-model/--whisper-device`), and the event with `text` and `lang` is
+  appended (on failure or an empty transcript `text` is empty and `error` says
+  why, so the clip is never lost). Corrections are a new `note`/`ask`. The
+  `id` is reserved durably (`out/feedback/audio/pending/<id>.json`) before the
+  202, so a retry while transcription is still running answers
+  `{"status": "pending"}` with the same id/path and schedules nothing; after it
+  completes a retry answers `"known"`. Audio asks show up in `kb/asks/` with the
+  transcript as title and a link to the clip.
+
+Appends are deduped and written under a file lock
+(`out/feedback/events.jsonl.lock`, `flock`, so the server threads and
+`vsum-research` cannot duplicate an id); a corrupt line (e.g. a truncated
+append) is skipped with a warning naming its line number, never turned into
+"no events". Every accepted batch schedules a debounced (~10 s)
+`video_summarizer.kb.rebuild` of the vault, single-flight: one rebuild at a
+time, triggers that arrive while one runs coalesce into exactly one follow-up.
+If the `kb` module is absent the hook logs and does nothing.
+
+## Knowledge base
+
+`vsum-kb` derives a small markdown vault under `out/kb/` (Obsidian-style
+`[[wikilinks]]`, browsable in the web UI) from the feedback events, the
+per-video `meta.json` / `curator.json` / `claims.json` and the curator runs'
+`picks.json`. It is rebuilt from scratch every time, so it is never edited by
+hand — except `kb/rules.md`, your hard rules, which the rebuild creates once
+and then leaves alone (and `kb/research/`, written by `vsum-research`). The
+rebuild renders into a sibling `out/kb.tmp-<pid>/` and swaps `videos/`,
+`topics/`, `channels/`, `asks/` and `profile.md` in by rename, so a failure
+mid-build leaves the live vault untouched:
+
+```
+out/kb/
+  profile.md            taste overview (Want more / Done with / Formats / Channels / Level / Languages)
+  rules.md              hand-written, prepended verbatim to every prompt; never regenerated
+  topics/<slug>.md      liked / disliked examples as links, trend, last_consumed
+  channels/<slug>.md    trust, good / bad examples
+  videos/<id>.md        frontmatter (exposure, rating, topics) + your notes + key claims + references
+  asks/<date>-<slug>.md `ask` events, status open until an `ask_done` event names them
+```
+
+```bash
+uv run vsum-kb rebuild                                 # out/kb/ from out/feedback/events.jsonl + artifacts
+uv run vsum-kb show videos/abc123                      # print one note by wikilink target
+uv run vsum-kb context --for rank --topics rust-async  # rules.md, profile, topic notes, linked notes (budgeted)
+```
+
+Exposure (`queued|started|finished|skipped`) comes from progress/finished/skip
+events and is never undone by a low rating; ratings ≥7 land under "Liked",
+≤4 under "Disliked". Unknown event types are ignored. `context()` is also a
+Python function for the ranker.
+
+## Research and feed sources
+
+Discovery is research, not polling (`guides/discovery-design.html` §5–6).
+Two layers feed the curator's ranker, both tagged with their `source` so later
+ratings can weigh them:
+
+**Feed sources** (`video_summarizer/sources.py`, cheap, no LLM) — a `Source` is
+anything with `fetch(ctx) -> list[Candidate]`; `Candidate` is a dataclass
+`{id, title, channel, channel_id, url, published, duration, source, evidence}`.
+
+| source tag | what |
+|---|---|
+| `rss:<channel-slug>` | YouTube RSS `feeds/videos.xml?channel_id=…` (no cookies); channel ids from `kb/channels/*.md` (`channel_id:` frontmatter) when known, else matched by name against `:ytsubs` |
+| `trusted:<channel-slug>` | same RSS, only channels whose vault note says `trust: trusted` |
+| `backcatalog:<channel-slug>` / `related:<video-id>` | for videos rated ≥ 8: the channel's uploads and a yt-dlp title search (best effort, yt-dlp has no related-videos extractor) |
+| `ytrec`, `ytsubs`, `trend:<topic>` | adapters over the existing `:ytrec` / `:ytsubs` / Google-Trends fetchers |
+| `research:<agent>` | candidates from research notes (below) |
+
+Everything passes the **stage-1 filter** `sources.prefilter(...)` before any LLM
+sees it: drops ids already exposed (finished/skipped/rated/queued, YouTube
+history, anything with a local `meta.json`), durations outside the bounds
+(unknown durations pass and are probed later), known language mismatches,
+and channels/topics hard-blocked in `kb/rules.md`; then dedupes across sources,
+keeping every source tag and concatenating evidence. `rules.md` block lines:
+
+```
+- never channel: <slug>     # slug as in kb/channels/<slug>.md (slugified channel name)
+- never topic: <slug>       # dropped when the slug occurs in the slugified title or in the source tag
+```
+
+`# ...` comments (whole-line or trailing) are ignored.
+
+`vsum-recommend` calls these automatically (`candidates_extra.json` in the run
+dir; RSS rows must be within `--days`, back-catalog/research rows are kept
+regardless of age) and shows `evidence` to the ranker.
+
+**Research agents** (`video_summarizer/research.py`) — questions are formed
+from the vault: open asks (`kb/asks/*.md`), topics with `trend: rising` or
+consumed in the last 30 days, talk/video/paper references in `claims.json` not
+yet researched, and a gap check every 14 days. One brief
+(`research_prompts/brief.md`: question, `kb.context` rules/profile/topic notes,
+exposure list, output contract) goes to every agent in parallel:
+
+| agent | command |
+|---|---|
+| `claude` | `claude -p --setting-sources "" --tools Write,WebSearch,WebFetch --allowedTools Write,WebSearch,WebFetch` (brief on stdin) |
+| `pi` | `pi --provider kimi-coding --model k3 -p --no-session --no-extensions --no-skills --no-prompt-templates --no-context-files --tools bash,write <brief>` (`KIMI_API_KEY` from the environment, e.g. `.envrc`) |
+| `codex` | `codex exec --skip-git-repo-check --ephemeral -s workspace-write -C <workdir> -c tools.web_search=true -o <workdir>/codex-last.txt -` (brief on stdin) |
+
+Environment: `VSUM_PI_BIN` points the `pi` runner at a machine-specific
+launcher (default: `pi` from `PATH`); `KIMI_API_KEY` is what that launcher
+needs (keep it in `.envrc`, gitignored — `set -a; source .envrc; set +a`);
+`VSUM_PROXY` (`socks5h://…`) is the region-search proxy for `vsum-recommend`.
+
+All three must produce the same JSON:
+
+```json
+{"candidates": [{"url": "…", "title": "…", "why": "…", "evidence_urls": ["…"], "confidence": 0.8}]}
+```
+
+(written to the target file; if an agent only prints it, the runner salvages
+the JSON from its last message / stdout). URLs are resolved to video ids
+(YouTube URL shape first, the yt-dlp probe for other pages), deduped against
+exposure, and written to `out/kb/research/<date>-<slug>.md` (frontmatter:
+question, kind, agents, failed, candidates, agreed, `ask`/`reason: ask:<slug>`
+for asks; one section per agent plus "Agreed by N agents") with a `.json`
+sidecar the curator reads. One agent failing never fails the run. Researching
+an ask appends an `ask_done` event (`device: research`), so `vsum-kb rebuild`
+marks it done.
+
+```bash
+uv run vsum-kb rebuild
+uv run vsum-research questions                                   # dry run: what would be asked
+uv run vsum-research run --questions 1 --agents claude,pi,codex  # research, write notes
+uv run vsum-research run --agents claude --timeout 600
+```
+
+## Evaluation
+
+`vsum-eval` replays every stored run against what you did afterwards: ranker
+priority (and the assessment verdict) of each pick is joined with your rating,
+finished/skip and tag events, then it reports Spearman rank correlation of
+priority vs rating (negative is good: priority 1 is best), top-5 precision
+(share of the judged top-5 picks rated ≥7 or finished), per-source,
+per-research-agent and per-verdict precision, and **proposed rules** — e.g.
+`clickbait` tagged three times on one channel becomes a `# why (ids)` comment
+line followed by `- never channel: <slug>`. Rules are only proposed (here and
+in the digest); you confirm one by pasting both lines into `out/kb/rules.md`.
+
+```bash
+uv run vsum-eval                                  # out/eval/<date>.html + a table on stdout
+uv run vsum-eval --rerank out/agents/2026-08-20-d529   # re-run the current rank.md on that run's cached candidates
+uv run vsum-eval --rerank out/agents/2026-08-20-d529 --agent-cmd 'python3 my_ranker.py'   # any stdin-prompt command
+```
+
+`--rerank` writes under `out/eval/rerank/<run>/` and shows how the ordering
+would change (Spearman old↔new, biggest moves, dropped/added ids); it never
+downloads anything.
 
 ## Docker
 

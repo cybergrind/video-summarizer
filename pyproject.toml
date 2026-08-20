@@ -18,12 +18,18 @@ dependencies = [
   # at runtime. Linux + NVIDIA only; CPU users can ignore them (--whisper-device cpu).
   "nvidia-cublas-cu12; sys_platform == 'linux'",
   "nvidia-cudnn-cu12; sys_platform == 'linux'",
+  # Multipart parsing for POST /api/feedback/audio (voice notes).
+  'python-multipart>=0.0.32',
 ]
 
 [project.scripts]
 vsum = 'video_summarizer.cli:main'
 vsum-web = 'video_summarizer.webapp:main'
 vsum-recommend = 'video_summarizer.recommend:main'
+vsum-kb = 'video_summarizer.kb:main'
+vsum-claims = 'video_summarizer.claims:main'
+vsum-research = 'video_summarizer.research:main'
+vsum-eval = 'video_summarizer.evaluate:main'
 
 # installed with: uv sync
 [dependency-groups]

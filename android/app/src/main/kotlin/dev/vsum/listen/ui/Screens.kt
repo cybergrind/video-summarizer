@@ -1,9 +1,14 @@
 package dev.vsum.listen.ui
 
+import dev.vsum.listen.model.UploadKind
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -56,9 +61,11 @@ import dev.vsum.listen.logic.ageLabel
 import dev.vsum.listen.logic.formatClock
 import dev.vsum.listen.logic.formatCompact
 import dev.vsum.listen.logic.formatUnplayed
+import dev.vsum.listen.logic.isDisputable
 import dev.vsum.listen.logic.isPlayable
+import dev.vsum.listen.logic.QueueSort
+import dev.vsum.listen.logic.SortMode
 import dev.vsum.listen.logic.unplayedSeconds
-import dev.vsum.listen.logic.verdictCaption
 import dev.vsum.listen.logic.viewsRatio
 import dev.vsum.listen.player.playerItemId
 import kotlinx.coroutines.delay
@@ -71,7 +78,16 @@ fun ListenUi(vm: ListenViewModel) {
         is Screen.Player -> PlayerScreen(vm, s.id)
         is Screen.Summary -> SummaryScreen(vm, s.id)
         Screen.Settings -> SettingsScreen(vm)
+        Screen.Asks -> AsksScreen(vm)
     }
+    // system back: one step up the (flat) screen stack instead of leaving the app
+    BackHandler(enabled = vm.screen != Screen.Queue) { vm.back() }
+    val items by vm.items.collectAsStateWithLifecycle()
+    vm.feedbackFor?.let { id ->
+        val item = items.firstOrNull { it.id == id }
+        if (item == null) vm.feedbackFor = null else FeedbackSheet(vm, item, items) { vm.flushRating(); vm.feedbackFor = null }
+    }
+    if (vm.askDialog) AskDialog(onDismiss = { vm.askDialog = false }, record = { RecordButton(vm, null, UploadKind.ASK) }) { vm.ask(it); vm.askDialog = false }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -79,6 +95,8 @@ fun ListenUi(vm: ListenViewModel) {
 fun QueueScreen(vm: ListenViewModel) {
     val items by vm.items.collectAsStateWithLifecycle()
     val pending by vm.pendingEvents.collectAsStateWithLifecycle()
+    val pendingUploads by vm.pendingUploads.collectAsStateWithLifecycle()
+    val sort by vm.sort.collectAsStateWithLifecycle()
     val playable = items.filter { !it.skipped }
     val unplayed = formatUnplayed(unplayedSeconds(playable))
     val skippedCount = items.count { it.skipped }
@@ -86,14 +104,18 @@ fun QueueScreen(vm: ListenViewModel) {
     Scaffold(topBar = {
         TopAppBar(
             title = { Text("Listen queue") },
-            actions = { TextButton(onClick = { vm.screen = Screen.Settings }) { Text("⚙") } },
+            actions = {
+                TextButton(onClick = { vm.askDialog = true }) { Text("Ask") }
+                TextButton(onClick = { vm.screen = Screen.Asks }) { Text("Asks") }
+                TextButton(onClick = { vm.screen = Screen.Settings }) { Text("⚙") }
+            },
         )
     }) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
             Column(Modifier.padding(16.dp, 12.dp)) {
                 Text("$unplayed unplayed" + if (skippedCount > 0) "  ·  $skippedCount skipped" else "", style = MaterialTheme.typography.titleLarge)
                 Text(
-                    "Last sync: ${vm.lastSync ?: "never"}  ·  $pending events pending",
+                    "Last sync: ${vm.lastSync ?: "never"}  ·  $pending events pending" + (if (pendingUploads > 0) "  ·  $pendingUploads voice notes pending" else ""),
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Spacer(Modifier.height(8.dp))
@@ -102,6 +124,7 @@ fun QueueScreen(vm: ListenViewModel) {
                     Spacer(Modifier.padding(8.dp))
                     Text(vm.syncStep, style = MaterialTheme.typography.bodySmall)
                 }
+                SortBar(sort) { vm.setSort(it) }
                 if (resume != null) {
                     Spacer(Modifier.height(8.dp))
                     ContinueCard(resume, vm.controller != null) { vm.playAll() }
@@ -112,10 +135,34 @@ fun QueueScreen(vm: ListenViewModel) {
                 Text("Nothing yet. Press Sync.", Modifier.padding(16.dp), color = MaterialTheme.typography.bodyMedium.color)
             }
             val maxViews = items.mapNotNull { it.views }.maxOrNull()
-            LazyColumn {
+            LazyColumn(state = vm.queueListState) {
                 items(items, key = { it.id }) { item ->
-                    QueueRow(item, maxViews, onClick = { vm.play(item) }, onToggleSkip = { vm.setSkipped(item, !item.skipped) })
+                    QueueRow(
+                        item, items, maxViews, onClick = { vm.play(item) }, onToggleSkip = { vm.setSkipped(item, !item.skipped) },
+                        onFeedback = { vm.feedbackFor = item.id }, onDispute = { vm.dispute(item) },
+                    )
                 }
+            }
+        }
+    }
+}
+
+/** Sort control: priority (default) · rating · age, each tap-able again to reverse. */
+@Composable
+private fun SortBar(sort: QueueSort, onChange: (QueueSort) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Sort:", style = MaterialTheme.typography.labelSmall)
+        SortMode.entries.forEach { mode ->
+            val active = sort.mode == mode
+            val label = when (mode) { SortMode.PRIORITY -> "priority"; SortMode.RATING -> "rating"; SortMode.AGE -> "age" }
+            TextButton(
+                onClick = { onChange(if (active) sort.copy(reversed = !sort.reversed) else QueueSort(mode)) },
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+            ) {
+                Text(
+                    if (active) label + (if (sort.reversed) " ▲" else " ▼") else label,
+                    style = MaterialTheme.typography.labelSmall, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                )
             }
         }
     }
@@ -141,14 +188,16 @@ private fun ContinueCard(item: Item, enabled: Boolean, onClick: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun QueueRow(item: Item, maxViews: Long?, onClick: () -> Unit, onToggleSkip: () -> Unit) {
+private fun QueueRow(item: Item, all: List<Item>, maxViews: Long?, onClick: () -> Unit, onToggleSkip: () -> Unit, onFeedback: () -> Unit, onDispute: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().alpha(if (item.skipped) 0.4f else 1f),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(
-            Modifier.weight(1f).clickable(enabled = isPlayable(item), onClick = onClick).padding(16.dp, 10.dp),
+            // tap = play, long-press = feedback sheet (also reachable from the ⋯ button for rows that are not playable)
+            Modifier.weight(1f).combinedClickable(onClick = { if (isPlayable(item)) onClick() }, onLongClick = onFeedback).padding(16.dp, 10.dp),
         ) {
             Text(item.title, style = MaterialTheme.typography.bodyLarge, maxLines = 2)
             val status = when {
@@ -162,9 +211,8 @@ private fun QueueRow(item: Item, maxViews: Long?, onClick: () -> Unit, onToggleS
                     .joinToString("  ·  "),
                 style = MaterialTheme.typography.bodySmall,
             )
-            val caption = listOfNotNull(verdictCaption(item), if (!item.summarized) "no summary yet" else null).joinToString("  ·  ")
-            if (caption.isNotEmpty()) {
-                Text(caption, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary, maxLines = 2)
+            VerdictBlock(item, all, extra = if (!item.summarized) "no summary yet" else null, compact = true) {
+                if (isDisputable(item)) TextButton(onClick = onDispute, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) { Text("Disagree", style = MaterialTheme.typography.labelSmall) }
             }
             ViewsMeter(item.views, maxViews)
             val dur = item.duration
@@ -176,6 +224,7 @@ private fun QueueRow(item: Item, maxViews: Long?, onClick: () -> Unit, onToggleS
                 )
             }
         }
+        IconButton(onClick = onFeedback) { Text("⋯", fontSize = 22.sp) }
         // skip toggle: ⊘ = skip & don't come back, ↺ = put it back in the queue
         IconButton(onClick = onToggleSkip, modifier = Modifier.padding(end = 4.dp)) {
             Text(if (item.skipped) "↺" else "⊘", fontSize = 22.sp)
@@ -216,8 +265,6 @@ fun PlayerScreen(vm: ListenViewModel, openedId: String) {
     var durationMs by remember { mutableLongStateOf(0L) }
     var playing by remember { mutableStateOf(false) }
     var speed by remember { mutableFloatStateOf(1.0f) }
-    var rating by remember(id) { mutableFloatStateOf((item?.rating ?: 5).toFloat()) }
-    var noteText by remember(id) { mutableStateOf("") }
     var confirmSkip by remember { mutableStateOf(false) }
     LaunchedEffect(controller) {
         while (true) {
@@ -258,7 +305,7 @@ fun PlayerScreen(vm: ListenViewModel, openedId: String) {
                     .joinToString("  ·  "),
                 style = MaterialTheme.typography.bodySmall,
             )
-            verdictCaption(item)?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary) }
+            VerdictBlock(item, items)
             val total = if (durationMs > 0) durationMs else ((item.duration ?: 0.0) * 1000).toLong()
             Slider(
                 value = if (total > 0) (positionMs.toFloat() / total).coerceIn(0f, 1f) else 0f,
@@ -295,14 +342,10 @@ fun PlayerScreen(vm: ListenViewModel, openedId: String) {
                 Text(if (summaryReady) "Summary" else if (!item.summarized) "Summary: not written yet" else "Summary: not downloaded")
             }
             HorizontalDivider()
-            Text("Rating: ${rating.toInt()}", style = MaterialTheme.typography.bodyMedium)
-            Slider(value = rating, onValueChange = { rating = it }, valueRange = 1f..10f, steps = 8,
-                onValueChangeFinished = { vm.rate(item, rating.toInt()) })
-            OutlinedTextField(
-                value = noteText, onValueChange = { noteText = it }, label = { Text("Note") },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Button(onClick = { vm.note(item, noteText); noteText = "" }, enabled = noteText.isNotBlank()) { Text("Add note") }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                Button(onClick = { vm.feedbackFor = item.id }) { Text("Feedback · notes · 🎤") }
+                if (isDisputable(item)) OutlinedButton(onClick = { vm.dispute(item) }) { Text("Disagree with ${item.verdict}") }
+            }
             if (item.notes.isNotBlank()) Text("Notes: ${item.notes}", style = MaterialTheme.typography.bodySmall)
         }
     }
