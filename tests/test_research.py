@@ -238,13 +238,64 @@ def test_run_question_writes_note_and_ask_done(tmp_path: Path):
     assert [x.kind for x in research.form_questions(vault, None, TODAY) if x.kind == 'ask'] == []
 
 
-def test_run_question_all_agents_failing_writes_note_without_ask_done(tmp_path: Path):
+def test_run_question_all_agents_failing_writes_note_and_closes_ask_with_error(tmp_path: Path):
     out_root = tmp_path / 'out'
     _vault(out_root)
     q = Question('ask', 'x', 'anything', ask_id='ask-1')
     note = research.run_question(out_root, q, ['claude'], {'claude': _fake_runner(fail=True)}, today=TODAY)
     assert 'failed: [claude]' in note.read_text()
-    assert load_events(out_root) == []
+    [done] = load_events(out_root)
+    assert (done['type'], done['ask'], done['note'], done['error']) == (
+        'ask_done',
+        'ask-1',
+        'research/2026-08-20-x',
+        'agents-failed',
+    )
+
+
+def test_close_asks_cli_closes_researched_and_old_asks(tmp_path: Path, capsys):
+    out_root = tmp_path / 'out'
+    vault = _vault(out_root)
+    (out_root / 'feedback').mkdir()
+    events = [
+        {
+            'id': 'ask-1',
+            'ts': '2026-08-19T10:00:00Z',
+            'video': None,
+            'device': 'p',
+            'type': 'ask',
+            'text': 'thread per core runtimes',
+        },
+        {'id': 'ask-2', 'ts': '2026-08-20T10:00:00Z', 'video': None, 'device': 'p', 'type': 'ask', 'text': 'fresh ask'},
+        {
+            'id': 'ask-3',
+            'ts': '2020-01-01T10:00:00Z',
+            'video': None,
+            'device': 'p',
+            'type': 'ask',
+            'text': 'ancient ask',
+        },
+    ]
+    (out_root / 'feedback' / 'events.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
+    (vault / 'asks' / '2026-08-20-fresh-ask.md').write_text(
+        '---\nid: ask-2\ndate: 2026-08-20\nstatus: open\n---\n# fresh ask\n'
+    )
+    (vault / 'asks' / '2020-01-01-ancient-ask.md').write_text(
+        '---\nid: ask-3\ndate: 2020-01-01\nstatus: open\n---\n# ancient ask\n'
+    )
+    (vault / 'research' / '2026-08-20-2026-08-19-thread-per-core.md').write_text(
+        '---\nkind: ask\nask: ask-1\ndate: 2026-08-20\n---\n# note\n'
+    )
+    assert research.main(['--out', str(out_root), 'close-asks']) == 0
+    done = {e['ask']: e for e in load_events(out_root) if e['type'] == 'ask_done'}
+    assert set(done) == {'ask-1'}
+    assert done['ask-1']['note'] == 'research/2026-08-20-2026-08-19-thread-per-core'
+    assert research.main(['--out', str(out_root), 'close-asks', '--older-than', '48']) == 0
+    done = {e['ask']: e for e in load_events(out_root) if e['type'] == 'ask_done'}
+    assert set(done) == {'ask-1', 'ask-3'}  # ask-1 not closed twice
+    assert done['ask-3']['note'] == 'stale'
+    out = capsys.readouterr().out
+    assert 'ask-3' in out
 
 
 def test_missing_runners_warns_and_lands_in_sidecar(tmp_path: Path, monkeypatch, caplog):

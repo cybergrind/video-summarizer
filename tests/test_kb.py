@@ -138,6 +138,23 @@ def test_ask_event_creates_open_ask_note(tmp_path: Path):
     assert 'status: done' in (tmp_path / 'kb' / 'asks' / '2026-08-19-old-ask.md').read_text()
 
 
+def test_same_text_asks_get_their_own_notes(tmp_path: Path):
+    from video_summarizer.kb import asks
+
+    events = [
+        _ev(id='a1', type='ask', text='Thank you.', video=None, ts='2026-08-21T09:00:00Z'),
+        _ev(id='b2c3d4e5-0000', type='ask', text='Thank you.', video=None, ts='2026-08-21T10:00:00Z'),
+    ]
+    assert [a['slug'] for a in asks(events)] == ['2026-08-21-thank-you', '2026-08-21-thank-you-b2c3d4e5']
+    _write_events(tmp_path, events)
+    counts = rebuild(tmp_path)
+    assert counts['asks'] == 2
+    assert sorted(p.name for p in (tmp_path / 'kb' / 'asks').glob('*.md')) == [
+        '2026-08-21-thank-you-b2c3d4e5.md',
+        '2026-08-21-thank-you.md',
+    ]
+
+
 def test_audio_ask_renders_transcript_and_audio_link(tmp_path: Path):
     _write_events(
         tmp_path,
@@ -330,3 +347,198 @@ def test_rebuild_swaps_subtrees_and_keeps_rules_and_research(tmp_path: Path):
     assert (kb_dir / 'rules.md').read_text() == '- never X\n'
     assert (kb_dir / 'videos' / 'abc123.md').is_file()
     assert not list(tmp_path.glob('kb.tmp-*'))
+
+
+def test_two_early_skips_no_finish_mark_channel_distrusted_and_topic_done_with(tmp_path: Path):
+    _video(tmp_path, 'abc123')
+    _video(tmp_path, 'def456')
+    _write_events(
+        tmp_path,
+        [
+            _ev(id='e1', type='progress', pos_s=30, video='abc123'),
+            _ev(id='e2', type='skip', video='abc123', ts='2026-08-20T10:01:00Z'),
+            _ev(id='e3', type='skip', video='def456', ts='2026-08-20T10:02:00Z'),
+        ],
+    )
+
+    rebuild(tmp_path)
+
+    channel = (tmp_path / 'kb' / 'channels' / 'jon-gjengset.md').read_text()
+    assert 'trust: distrusted' in channel
+    assert 'finished: 0' in channel
+    assert 'skipped: 2' in channel
+    assert 'early_skips: 2' in channel
+    profile = (tmp_path / 'kb' / 'profile.md').read_text()
+    done = profile.split('## Done with')[1].split('## Formats')[0]
+    assert '- [[topics/rust-async]] — skipped 2/2, 0 finished' in done
+    channels = profile.split('## Channels')[1].split('## Level')[0]
+    assert '- distrusted: [[channels/jon-gjengset]] (skipped 2/2, 0 finished)' in channels
+    assert '- only en, ru (hard rule: drop other languages, e.g. German)' in profile
+
+
+def test_late_skip_after_a_finish_is_not_distrust(tmp_path: Path):
+    _video(tmp_path, 'abc123')
+    _video(tmp_path, 'def456')
+    _write_events(
+        tmp_path,
+        [
+            _ev(id='e1', type='finished', video='abc123'),
+            _ev(id='e2', type='progress', pos_s=900, video='def456'),
+            _ev(id='e3', type='skip', video='def456', ts='2026-08-20T10:02:00Z'),
+        ],
+    )
+    rebuild(tmp_path)
+    channel = (tmp_path / 'kb' / 'channels' / 'jon-gjengset.md').read_text()
+    assert 'trust:' not in channel
+    assert 'finished: 1' in channel
+    assert 'skipped: 1' in channel
+    assert 'early_skips: 0' in channel
+    profile = (tmp_path / 'kb' / 'profile.md').read_text()
+    assert '- distrusted: _none yet_' in profile
+
+
+def test_notes_on_skipped_videos_render_as_rules_in_profile(tmp_path: Path):
+    _video(tmp_path, 'abc123')
+    _video(tmp_path, 'def456')
+    _video(tmp_path, 'ghi789')
+    _write_events(
+        tmp_path,
+        [
+            _ev(id='e1', type='skip', video='abc123'),
+            _ev(id='e2', type='note', video='abc123', text='low effort, ai generated', ts='2026-08-20T10:05:00Z'),
+            _ev(id='e3', type='finished', video='def456'),
+            _ev(id='e4', type='rating', video='def456', value=8),
+            _ev(id='e5', type='note', video='def456', text='great depth', ts='2026-08-20T10:06:00Z'),
+            _ev(id='e6', type='finished', video='ghi789'),
+            _ev(id='e7', type='rating', video='ghi789', value=3),
+            _ev(
+                id='e8',
+                type='audio_note',
+                video='ghi789',
+                text="i don't know german",
+                position_s=29.8,
+                ts='2026-08-20T11:00:00Z',
+            ),
+        ],
+    )
+
+    rebuild(tmp_path)
+
+    profile = (tmp_path / 'kb' / 'profile.md').read_text()
+    assert '## Rules from your notes' in profile
+    rules = profile.split('## Rules from your notes')[1].split('## ')[0]
+    lines = [ln for ln in rules.splitlines() if ln.startswith('- ')]
+    assert lines == [
+        '- "i don\'t know german" — [[channels/jon-gjengset]] [[videos/ghi789]]',
+        '- "low effort, ai generated" — [[channels/jon-gjengset]] [[videos/abc123]]',
+    ]
+    assert 'great depth' not in profile
+
+
+def test_channel_caps_from_vault(tmp_path: Path):
+    from video_summarizer.kb import channel_caps, channel_stats_from_vault
+
+    _video(tmp_path, 'abc123')
+    _video(tmp_path, 'def456')
+    other = _video(tmp_path, 'zzz999')
+    (other / 'curator.json').write_text(json.dumps({'channel': 'Good One', 'topic': 'Rust Async'}))
+    _write_events(
+        tmp_path,
+        [
+            _ev(id='e1', type='skip', video='abc123'),
+            _ev(id='e2', type='skip', video='def456'),
+            _ev(id='e3', type='finished', video='zzz999'),
+        ],
+    )
+    rebuild(tmp_path)
+
+    assert channel_caps(tmp_path) == {'jon-gjengset': 1}
+    stats = channel_stats_from_vault(tmp_path)
+    assert stats['jon-gjengset'] == {'finished': 0, 'skipped': 2, 'early_skips': 2}
+    assert stats['good-one'] == {'finished': 1, 'skipped': 0, 'early_skips': 0}
+    assert channel_caps(tmp_path / 'nowhere') == {}
+
+
+def test_short_or_liked_notes_are_not_rules(tmp_path: Path):
+    _video(tmp_path, 'abc123')
+    _video(tmp_path, 'def456')
+    _write_events(
+        tmp_path,
+        [
+            _ev(id='e1', type='skip', video='abc123'),
+            _ev(id='e2', type='note', video='abc123', text='Drop', ts='2026-08-20T10:01:00Z'),
+            _ev(id='e3', type='audio_note', video='abc123', text='Thank you.', position_s=3, ts='2026-08-20T10:02:00Z'),
+            _ev(
+                id='e4', type='note', video='abc123', text='Over and out ok', ts='2026-08-20T10:03:00Z'
+            ),  # 4 words, 15 chars
+            _ev(id='e5', type='note', video='abc123', text='starts with the obvious', ts='2026-08-20T10:04:00Z'),
+            _ev(id='e6', type='skip', video='def456'),
+            _ev(id='e7', type='rating', video='def456', value=8),
+            _ev(
+                id='e8', type='note', video='def456', text='liked it, just had no time today', ts='2026-08-20T10:05:00Z'
+            ),
+        ],
+    )
+    rebuild(tmp_path)
+    profile = (tmp_path / 'kb' / 'profile.md').read_text()
+    rules = profile.split('## Rules from your notes')[1].split('## ')[0]
+    assert [ln for ln in rules.splitlines() if ln.startswith('- ')] == [
+        '- "starts with the obvious" — [[channels/jon-gjengset]] [[videos/abc123]]',
+        '- "Over and out ok" — [[channels/jon-gjengset]] [[videos/abc123]]',
+    ]
+    assert 'no time today' not in profile
+
+
+def test_rebuild_honours_reconcile_aliases_transitively(tmp_path: Path):
+    _video(tmp_path, 'v1', topic='AI as a')
+    _video(tmp_path, 'v2', topic='AI as a working developer')
+    _video(tmp_path, 'v3', topic='Agents at work')
+    _write_events(tmp_path, [_ev(id='e1', type='rating', value=8, video='v1')])
+    (tmp_path / 'kb').mkdir()
+    (tmp_path / 'kb' / 'reconcile.json').write_text(
+        json.dumps({'aliases': {'ai-as-a': 'ai-as-a-working-developer', 'ai-as-a-working-developer': 'agents-at-work'}})
+    )
+
+    counts = rebuild(tmp_path)
+
+    assert counts['topics'] == 1
+    topics = sorted(p.name for p in (tmp_path / 'kb' / 'topics').iterdir())
+    assert topics == ['agents-at-work.md']
+    for vid in ('v1', 'v2', 'v3'):
+        assert 'topics: [agents-at-work]' in (tmp_path / 'kb' / 'videos' / f'{vid}.md').read_text()
+    topic = (tmp_path / 'kb' / 'topics' / 'agents-at-work.md').read_text()
+    assert '3 video(s)' in topic
+    assert '[[videos/v1]] (8)' in topic
+    assert 'name: Agents at work' in topic
+
+
+def test_render_topic_lists_research_notes_and_overlay_note(tmp_path: Path):
+    _video(tmp_path, 'v1', topic='Rust Async')
+    _write_events(tmp_path, [_ev(id='e1', type='finished', video='v1')])
+    research = tmp_path / 'kb' / 'research'
+    research.mkdir(parents=True)
+    (research / '2026-08-20-gap-x.md').write_text(
+        '---\ndate: 2026-08-20\nkind: gap\ntopics: [rust-async, other]\n---\n# x\n'
+    )
+    (research / '2026-08-19-unrelated.md').write_text('---\ndate: 2026-08-19\nkind: gap\ntopics: [other]\n---\n# y\n')
+    (tmp_path / 'kb' / 'reconcile.json').write_text(
+        json.dumps(
+            {
+                'topic_notes': {'rust-async': {'summary': 'Runtimes and executors.', 'research': ['2026-08-18-ask-z']}},
+                'profile': {'want_more': [{'topic': 'rust-async', 'why': 'keeps finishing'}], 'done_with': []},
+            }
+        )
+    )
+
+    rebuild(tmp_path)
+
+    topic = (tmp_path / 'kb' / 'topics' / 'rust-async.md').read_text()
+    assert 'Runtimes and executors.' in topic
+    research_section = topic.split('## Research')[1]
+    assert '[[research/2026-08-20-gap-x]]' in research_section
+    assert '[[research/2026-08-18-ask-z]]' in research_section
+    assert 'unrelated' not in topic
+    profile = (tmp_path / 'kb' / 'profile.md').read_text()
+    want = profile.split('## Want more')[1].split('## ')[0]
+    assert '[[topics/rust-async]]' in want
+    assert 'keeps finishing' in want

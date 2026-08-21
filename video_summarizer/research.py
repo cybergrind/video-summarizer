@@ -29,7 +29,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from video_summarizer.download import DEFAULT_COOKIES_FROM_BROWSER, _probe
-from video_summarizer.feedback import append_events, disputed_ids, effective_state, load_events
+from video_summarizer.feedback import append_events, disputed_ids, effective_state, load_events, parse_ts
 from video_summarizer.jobs import JobBusy, job_lock
 from video_summarizer.kb import KB_DIR, context, slugify
 from video_summarizer.sources import frontmatter, vault_exposure
@@ -318,8 +318,15 @@ def parse_output(text: str) -> list[dict]:
     return out
 
 
-def run_cli_agent(name: str, brief: str, target: Path, timeout: float = DEFAULT_TIMEOUT) -> None:
-    """Run one CLI agent on the brief; it must leave JSON in `target` (or, failing that, print it)."""
+def run_cli_agent(
+    name: str,
+    brief: str,
+    target: Path,
+    timeout: float = DEFAULT_TIMEOUT,
+    parse: Callable[[str], object] = parse_output,
+) -> None:
+    """Run one CLI agent on the brief; it must leave JSON in `target` (or, failing that, print it, in
+    which case `parse` validates the printed text and its result is written to `target`)."""
     workdir = target.parent.resolve()
     argv, on_stdin = agent_command(name, target.resolve(), workdir)
     if not on_stdin:
@@ -340,10 +347,10 @@ def run_cli_agent(name: str, brief: str, target: Path, timeout: float = DEFAULT_
     last = workdir / f'{name}-last.txt'
     for text in (last.read_text() if last.is_file() else '', res.stdout):
         try:
-            rows = parse_output(text)
+            data = parse(text)
         except ValueError, json.JSONDecodeError:
             continue
-        target.write_text(json.dumps({'candidates': rows}, ensure_ascii=False))
+        target.write_text(json.dumps(data if isinstance(data, dict) else {'candidates': data}, ensure_ascii=False))
         return
     raise RuntimeError(f'{name} exited {res.returncode} without writing {target.name}: {res.stderr.strip()[-300:]!r}')
 
@@ -513,23 +520,54 @@ def run_question(
             indent=1,
         )
     )
-    if q.ask_id and any(r.ok for r in results):
-        append_events(
-            out_root,
-            [
-                {
-                    'id': str(uuid.uuid4()),
-                    'ts': datetime.now(UTC).isoformat(timespec='seconds'),
-                    'video': None,
-                    'device': 'research',
-                    'type': 'ask_done',
-                    'ask': q.ask_id,
-                    'note': f'{RESEARCH_DIR}/{stem}',
-                }
-            ],
-        )
+    if q.ask_id:  # the ask closes either way: a note exists; `error` records that no agent answered
+        error = None if any(r.ok for r in results) else 'agents-failed'
+        _ask_done(out_root, q.ask_id, f'{RESEARCH_DIR}/{stem}', error=error)
     log.info('wrote %s (%d candidates, %d agreed)', note, len(merged), sum(len(r['agents']) >= 2 for r in merged))
     return note
+
+
+def _ask_done(out_root: Path, ask_id: str, note: str, error: str | None = None) -> None:
+    event = {
+        'id': str(uuid.uuid4()),
+        'ts': datetime.now(UTC).isoformat(timespec='seconds'),
+        'video': None,
+        'device': 'research',
+        'type': 'ask_done',
+        'ask': ask_id,
+        'note': note,
+    }
+    if error:
+        event['error'] = error
+    append_events(out_root, [event])
+
+
+def close_asks(out_root: Path, older_than_h: float | None = None, now: datetime | None = None) -> list[dict]:
+    """Close open asks that research already answered (a note with `ask: <id>` in kb/research/) and,
+    with `older_than_h`, asks older than that many hours (note `stale`). Returns the ask rows closed."""
+    from video_summarizer.kb import asks as ask_rows
+
+    now = now or datetime.now(UTC)
+    notes: dict[str, str] = {}
+    for p in sorted((out_root / KB_DIR / RESEARCH_DIR).glob('*.md')):
+        fm = frontmatter(p)
+        if fm.get('ask'):
+            notes[fm['ask']] = f'{RESEARCH_DIR}/{p.stem}'
+    events = load_events(out_root)
+    closed = []
+    for row in ask_rows(events):
+        if row['status'] == 'done':
+            continue
+        asked = parse_ts(next((e.get('ts') for e in events if e.get('id') == row['id']), None))
+        if row['id'] in notes:
+            note = notes[row['id']]
+        elif older_than_h is not None and asked is not None and now - asked > timedelta(hours=older_than_h):
+            note = 'stale'
+        else:
+            continue
+        _ask_done(out_root, row['id'], note)
+        closed.append({**row, 'note': note})
+    return closed
 
 
 def configured_agents() -> list[str]:
@@ -579,12 +617,22 @@ def _main(argv: list[str] | None = None) -> int:
         '--agents', default=','.join(configured_agents()), help=f'comma-separated (default: ${AGENTS_ENV} or all)'
     )
     p_run.add_argument('--timeout', type=float, default=DEFAULT_TIMEOUT, help='per-agent seconds')
+    p_close = sub.add_parser(
+        'close-asks', help='ask_done for open asks that already have a research note (or are old)', parents=[common]
+    )
+    p_close.add_argument(
+        '--older-than', type=float, default=None, metavar='H', help='also close asks older than H hours'
+    )
     args = ap.parse_args(argv)
     args.out = getattr(args, 'out', Path('out'))
     logging.basicConfig(
         level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s', datefmt='%H:%M:%S'
     )
 
+    if args.cmd == 'close-asks':
+        for row in close_asks(args.out, args.older_than):
+            print(f'closed {row["id"]} ({row["note"]}): {row["text"]}')
+        return 0
     vault = args.out / KB_DIR
     qs = form_questions(vault, args.out)
     if args.cmd == 'questions':
