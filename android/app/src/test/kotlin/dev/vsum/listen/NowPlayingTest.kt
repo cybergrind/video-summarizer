@@ -3,12 +3,13 @@ package dev.vsum.listen
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import dev.vsum.listen.player.NowPlaying
-import dev.vsum.listen.player.playerItemId
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
 
-/** The player screen must follow the controller's current media item, not the id it was opened with. */
+/** The UI's single source of truth for which item plays and whether it plays (auto-advance, Next, notification). */
 class NowPlayingTest {
     private fun media(id: String) = MediaItem.Builder().setMediaId(id).build()
 
@@ -26,8 +27,14 @@ class NowPlayingTest {
     }
 
     @Test
-    fun playerScreenShowsNowPlayingAndFallsBackToOpenedId() {
-        assertEquals("b", playerItemId(nowPlaying = "b", opened = "a"))
-        assertEquals("a", playerItemId(nowPlaying = null, opened = "a"))
+    fun nowPlayingTracksIsPlayingForTheQueueBar() {
+        val np = NowPlaying()
+        assertFalse(np.playing.value)
+        np.onIsPlayingChanged(true)
+        assertTrue(np.playing.value)
+        np.onIsPlayingChanged(false)
+        assertFalse(np.playing.value)
+        np.setPlaying(true)
+        assertTrue(np.playing.value)
     }
 }

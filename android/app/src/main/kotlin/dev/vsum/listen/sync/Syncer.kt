@@ -6,7 +6,7 @@ import dev.vsum.listen.logic.hasOpenAsk
 import dev.vsum.listen.logic.listJson
 import dev.vsum.listen.logic.retiredIds
 import dev.vsum.listen.logic.UploadOutcome
-import dev.vsum.listen.logic.pruneCandidates
+import dev.vsum.listen.logic.evictionCandidates
 import dev.vsum.listen.logic.queueOrder
 import dev.vsum.listen.model.Events
 import dev.vsum.listen.model.UploadState
@@ -63,7 +63,7 @@ fun mergeManifest(local: List<Item>, manifest: List<ManifestItem>): List<Item> {
 /**
  * The SYNC table of the plan: (0) queue one progress event per changed item, (1) POST outbox,
  * (1b) POST pending voice notes (multipart, idempotent by id) and (1c) read back transcripts / ask statuses,
- * (2) GET manifest, (3) download missing files with Range resume, (4) prune accepted finished/skip.
+ * (2) GET manifest, (2b) evict audio of retired / skipped / dropped rows, (3) download missing files with Range resume.
  * Every step is independent; a failure is recorded and state is kept.
  */
 class Syncer(
@@ -135,15 +135,31 @@ class Syncer(
         val local = store.items()
         val merged = queueOrder(mergeManifest(local, manifest))
         store.upsert(merged)
-        // rows that left the manifest and have no local audio are just gone
         val manifestIds = manifest.map { it.id }.toSet()
+        // rows that left the manifest and have no local audio are just gone
         store.delete(local.filter { it.id !in manifestIds && it.audioPath == null }.map { it.id })
+
+        // 2b. evict before downloading so the freed quota is available to this sync: retired (accepted finished/skip
+        //     not followed by a dispute), skipped locally, or dropped from the manifest. Rows still in the manifest
+        //     keep their row with the paths cleared (an un-skip re-downloads next sync); the rest are deleted.
+        onStep("Cleaning up")
+        val retired = retiredIds(store.retirementEvents(), store.remoteEvents())
+        val evicted = evictionCandidates(store.items(), manifestIds, retired)
+        evicted.forEach { item ->
+            listOfNotNull(item.audioPath, item.transcriptPath, item.summaryPath).forEach { File(it).delete() }
+        }
+        store.delete(evicted.filter { it.id !in manifestIds }.map { it.id })
+        store.upsert(evicted.filter { it.id in manifestIds }.map { it.copy(audioPath = null, transcriptPath = null, summaryPath = null) })
+        val evictedIds = evicted.map { it.id }.toSet()
 
         // 3. download missing files. Audio is mandatory (error recorded); transcript/summary are opportunistic:
         //    they 404 while `summarized` is false and are retried on every later sync until they exist.
         var downloaded = 0
         var used = store.items().sumOf { if (it.audioPath != null) File(it.audioPath).length() else 0L }
-        for ((i, item) in merged.withIndex()) {
+        val current = store.items().associateBy { it.id }
+        for ((i, item) in merged.map { current[it.id] ?: it }.withIndex()) {
+            // skipped / retired rows are not (re)downloaded: that would undo the eviction above
+            if (item.skipped || item.id in retired || item.id in evictedIds) continue
             val audio = File(filesDir, "audio/${item.id}.mp3")
             val transcript = File(filesDir, "text/${item.id}.transcript.json")
             val summary = File(filesDir, "text/${item.id}.summary.html")
@@ -179,14 +195,6 @@ class Syncer(
             if (row != item) store.upsert(listOf(row))
         }
 
-        // 4. prune: only items whose latest finished/skip/dispute event (by ts) is an accepted finished/skip
-        onStep("Cleaning up")
-        val prune = pruneCandidates(store.items(), retiredIds(store.retirementEvents(), store.remoteEvents()))
-        prune.forEach { item ->
-            listOfNotNull(item.audioPath, item.transcriptPath, item.summaryPath).forEach { File(it).delete() }
-        }
-        store.delete(prune.map { it.id })
-
-        SyncResult(pushed, uploaded, manifest.size, downloaded, prune.size, errors)
+        SyncResult(pushed, uploaded, manifest.size, downloaded, evicted.size, errors)
     }
 }

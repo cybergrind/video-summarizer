@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 
 const val DEFAULT_BASE_URL = "http://video.lan"
+const val DEFAULT_STORAGE_CAP_GB = 5
 
 class Settings(context: Context) {
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -45,6 +46,11 @@ class Settings(context: Context) {
 
     /** [skipCategories] when [skipAds] is on, else nothing. */
     val enabledSkipCategories: Set<String> get() = if (skipAds) skipCategories else emptySet()
+
+    /** local audio budget in GB (>= 1); Sync stops downloading when the files on disk would exceed it. */
+    var storageCapGb: Int
+        get() = dev.vsum.listen.logic.clampCapGb(prefs.getInt("storage_cap_gb", DEFAULT_STORAGE_CAP_GB))
+        set(v) = prefs.edit().putInt("storage_cap_gb", dev.vsum.listen.logic.clampCapGb(v)).apply()
 
     var lastSync: String?
         get() = prefs.getString("last_sync", null)

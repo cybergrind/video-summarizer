@@ -36,5 +36,3 @@ class NowPlaying : Player.Listener {
     }
 }
 
-/** What the player screen renders: the item that is playing, else the one it was opened with (nothing playing yet). */
-fun playerItemId(nowPlaying: String?, opened: String): String = nowPlaying ?: opened

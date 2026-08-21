@@ -201,6 +201,67 @@ class SyncTest {
     }
 
     @Test
+    fun skippedAudioIsEvictedBeforeDownloadsSoCapIsFreed() = runBlocking {
+        manifestJson = manifest("a", "b")
+        val cap = { Syncer(ServerApi(OkHttpClient(), server.url("/").toString().trimEnd('/')), store, files, "pixel", maxAudioBytes = 15) }
+        cap().sync()
+        val a = store.items["a"]!!
+        assertTrue(File(a.audioPath!!).exists())
+        assertNull(store.items["b"]!!.audioPath)
+        // user skips a locally (flag only, as if the file deletion had not happened yet)
+        store.upsert(listOf(a.copy(skipped = true)))
+        store.addEvent(Events.skip("a", "pixel"))
+        val r = cap().sync()
+        assertTrue(r.errors.toString(), r.ok)
+        assertEquals(1, r.pruned)
+        assertEquals(1, r.downloaded)
+        assertFalse(File(a.audioPath!!).exists())
+        assertNull(store.items["a"]!!.audioPath)            // still in the manifest: row kept, audio gone
+        assertTrue(store.items["a"]!!.skipped)
+        assertTrue(File(store.items["b"]!!.audioPath!!).exists())
+    }
+
+    @Test
+    fun rowsThatLeftTheManifestLoseTheirAudio() = runBlocking {
+        manifestJson = manifest("a", "b")
+        syncer().sync()
+        val a = store.items["a"]!!
+        manifestJson = manifest("b")
+        val r = syncer().sync()
+        assertTrue(r.errors.toString(), r.ok)
+        assertEquals(1, r.pruned)
+        assertFalse(File(a.audioPath!!).exists())
+        assertFalse(File(a.transcriptPath!!).exists())
+        assertNull(store.items["a"])
+        assertTrue(File(store.items["b"]!!.audioPath!!).exists())
+    }
+
+    @Test
+    fun unskipRedownloadsOnNextSync() = runBlocking {
+        manifestJson = manifest("a")
+        syncer().sync()
+        store.upsert(listOf(store.items["a"]!!.copy(skipped = true)))
+        syncer().sync()
+        assertNull(store.items["a"]!!.audioPath)
+        store.upsert(listOf(store.items["a"]!!.copy(skipped = false)))
+        val r = syncer().sync()
+        assertEquals(1, r.downloaded)
+        assertTrue(File(store.items["a"]!!.audioPath!!).exists())
+    }
+
+    @Test
+    fun applySkipDeletesLocalAudioImmediately() = runBlocking {
+        manifestJson = manifest("a")
+        syncer().sync()
+        val a = store.items["a"]!!
+        dev.vsum.listen.logic.applySkip(store, a, "pixel", true)
+        assertFalse(File(a.audioPath!!).exists())
+        assertNull(store.items["a"]!!.audioPath)
+        assertTrue(store.items["a"]!!.skipped)
+        assertEquals(1, store.events.values.count { it.type == "skip" })
+    }
+
+    @Test
     fun failedPushMeansNoPrune() = runBlocking {
         manifestJson = manifest("a")
         syncer().sync()
@@ -348,8 +409,8 @@ class SyncTest {
         manifestJson = manifest("a")
         syncer().sync()
         store.addEvent(Events.skip("a", "pixel", "2026-08-21T10:00:00Z"))
-        syncer().sync()                                             // skip accepted; a was pruned...
-        assertNull(store.items["a"])
+        syncer().sync()                                             // skip accepted; a's audio was evicted (row stays: still in manifest)
+        assertNull(store.items["a"]!!.audioPath)
         // ...but the server re-serves it after a dispute on another client, or: the user disputes right away
         manifestJson = manifest("a")
         store.addEvent(Events.dispute("a", "pixel", "skip", ts = "2026-08-21T11:00:00Z"))
@@ -363,7 +424,7 @@ class SyncTest {
         store.addEvent(Events.skip("a", "pixel", "2026-08-21T12:00:00Z"))
         val r2 = syncer().sync()
         assertEquals(1, r2.pruned)
-        assertNull(store.items["a"])
+        assertNull(store.items["a"]!!.audioPath)
     }
 
     @Test

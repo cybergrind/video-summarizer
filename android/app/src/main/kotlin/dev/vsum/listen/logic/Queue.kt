@@ -23,9 +23,21 @@ fun formatUnplayed(seconds: Double): String {
     return if (h > 0) "$h h ${m.toString().padStart(2, '0')} min" else "$m min"
 }
 
-/** The single prune rule (plan A6): delete local audio only for ids that [retiredIds] says are retired. */
-fun pruneCandidates(items: List<Item>, acceptedRetired: Set<String>): List<Item> =
-    items.filter { it.audioPath != null && it.id in acceptedRetired }
+/**
+ * Local audio to evict before downloading (quota first): rows with a file whose id the server retired
+ * ([retired], see [retiredIds]), rows the user skipped, and rows that left the manifest. Finished-but-unaccepted
+ * and unfinished rows keep their audio.
+ */
+fun evictionCandidates(items: List<Item>, manifestIds: Set<String>, retired: Set<String>): List<Item> =
+    items.filter { it.audioPath != null && (it.id in retired || it.skipped || it.id !in manifestIds) }
+
+const val MIN_CAP_GB = 1
+
+/** Settings value -> at least [MIN_CAP_GB]. */
+fun clampCapGb(gb: Int): Int = gb.coerceAtLeast(MIN_CAP_GB)
+
+/** Storage cap in bytes for [clampCapGb] gigabytes. */
+fun capBytes(gb: Int): Long = clampCapGb(gb) * dev.vsum.listen.sync.ONE_GB
 
 /** "64k", "1.2M": one decimal below 10 of a unit, none above. */
 fun formatCompact(n: Long?): String? {

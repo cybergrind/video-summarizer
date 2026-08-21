@@ -4,7 +4,6 @@ import dev.vsum.listen.data.Item
 import dev.vsum.listen.logic.FINISHED_RATIO
 import dev.vsum.listen.logic.formatUnplayed
 import dev.vsum.listen.logic.isFinished
-import dev.vsum.listen.logic.pruneCandidates
 import dev.vsum.listen.logic.queueOrder
 import dev.vsum.listen.logic.unplayedSeconds
 import org.junit.Assert.assertEquals
@@ -21,10 +20,11 @@ fun item(
     priority: Int? = null,
     run: String = "r",
     sortKey: Int = 0,
+    skipped: Boolean = false,
 ) = Item(
     id = id, path = "agents/r/$id", run = run, title = id, priority = priority, sortKey = sortKey, duration = duration, bytes = 1,
     audioUrl = "/out/agents/r/$id/audio.mp3", transcriptUrl = "/out/agents/r/$id/transcript.json",
-    summaryUrl = "/out/agents/r/$id/summary.html", audioPath = audioPath, positionS = positionS, finished = finished,
+    summaryUrl = "/out/agents/r/$id/summary.html", audioPath = audioPath, positionS = positionS, finished = finished, skipped = skipped,
 )
 
 class QueueMathTest {
@@ -82,23 +82,5 @@ class QueueOrderTest {
     fun manifestPositionIsIgnoredWhenPriorityDiffers() {
         val items = listOf(item("first", priority = 9, sortKey = 0), item("second", priority = 0, sortKey = 1))
         assertEquals(listOf("second", "first"), queueOrder(items).map { it.id })
-    }
-}
-
-class PruneRuleTest {
-    @Test
-    fun neverDeletesUnfinishedOrUnaccepted() {
-        val items = listOf(
-            item("acceptedFinished", finished = true),
-            item("localFinishedNotAccepted", finished = true),
-            item("unfinished"),
-            item("acceptedButNoAudio", finished = true, audioPath = null),
-        )
-        val accepted = setOf("acceptedFinished", "acceptedButNoAudio", "unfinished")
-        // "unfinished" is in accepted only to prove the rule is about server acceptance of finished/skip,
-        // which the store computes; here we assert prune only takes items with local audio among accepted ids
-        val pruned = pruneCandidates(items, accepted)
-        assertEquals(listOf("acceptedFinished", "unfinished"), pruned.map { it.id })
-        assertEquals(emptyList<Item>(), pruneCandidates(items, emptySet()))
     }
 }

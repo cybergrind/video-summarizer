@@ -27,7 +27,7 @@ segments (SponsorBlock / LLM marks from the manifest) while playing.
 cd android
 echo "sdk.dir=$HOME/Android/Sdk" > local.properties        # not committed
 export JAVA_HOME=/opt/android-studio/jbr
-./gradlew :app:testDebugUnitTest     # 144 JVM tests (manifest parsing, events, queue/playlist/resume, play decision, sort modes, skip events, age label + published_at, retirement fold + prune,
+./gradlew :app:testDebugUnitTest     # 158 JVM tests (manifest parsing, events, queue/playlist/resume, playback decisions, sort modes, skip events, age label + published_at, retirement fold + prune,
                                      #  sync with MockWebServer, feedback events/tags/dispute, voice-note upload state machine + multipart, ask status /
                                      #  read-back / reopen, explainability parse/merge/evidence, rating debounce, pause/resume around recording, audio asks,
                                      #  ad segments: parse/persist/merge + SkipPolicy + caption)
@@ -44,6 +44,8 @@ Settings screen (gear icon): server base URL (default `http://video.lan`) and de
 adb shell am start -n dev.vsum.listen/.MainActivity --es base_url http://video.lan --es device pixel --ez sync true
 adb shell am start -n dev.vsum.listen/.MainActivity --es play 5j9cDZtLJrE   # start playback of an item (debug; a second call for the playing item logs "already playing, navigate only")
 adb shell am start -n dev.vsum.listen/.MainActivity --ez pause true         # pause (debug)
+adb shell am start -n dev.vsum.listen/.MainActivity --es open <id>        # = queue row tap: opens the card, never plays
+adb shell am start -n dev.vsum.listen/.MainActivity --es toggle <id>      # = that card's Play/Pause button
 adb shell am start -n dev.vsum.listen/.MainActivity --es fake_segments zeJA_W2VsB0:10-40   # inject a local sponsor segment (debug; until the next sync)
 adb shell am start -n dev.vsum.listen/.MainActivity --es seek 8                          # seek the controller (seconds, debug)
 adb logcat -s vsum.Sync vsum.Playback vsum.Skip
@@ -89,13 +91,18 @@ audio ask (`kind=ask`, no video).
   accepted finished/skip retires — a later `dispute` (local, still unsent, or read back from another device)
   un-retires the item so it is never pruned, a later skip retires it again.
   Any step failure: toast, state kept. 1 GB audio cap. Everything renders from Room; offline is fine.
-- **Play decision** (`logic/PlayDecision.kt: playDecision`): every "play this item" entry point (queue row, Continue card,
-  `--es play`, the player's Play button) goes through `ListenViewModel.play`, which asks the pure function what to do
-  with the controller's current id / `playWhenReady` / position: the item that is **already playing → NavigateOnly**
-  (the player is not touched, only the player screen opens — it used to rebuild the playlist and seek to the up-to-5-s-old
-  saved position, so the audio jumped back); the current item **paused → Resume** in place (`play()` without a seek,
-  unless the player sits at 0 and a position is saved); **another item → StartAt** the saved position with a fresh playlist.
-  Logcat: `vsum.Sync: play <id>: already playing, navigate only` / `play <id>: resumed in place` / `play <id> from Ns`.
+- **Playback decisions** (`logic/Playback.kt`): nothing in `Screens.kt` decides anything about playback; the UI names an
+  intent on the ViewModel and the pure functions decide from the *screen's* item id vs the controller's `PlayerState`
+  (loaded id / `playWhenReady` / position). `open(item)` = queue row tap: `Screen.Player(item.id)`, never plays.
+  `toggleForItem(item)` = that card's button (`playerAction`): this item **playing → Pause**; this item **paused → Resume**
+  in place (seek to the saved position only if the player sits at 0); **anything else → StartAt** the saved position with
+  a fresh playlist, replacing whatever plays. `play(item)` = Continue card / now-playing bar title / `--es play`
+  (`playAction`): same, except the item already playing is **NavigateOnly** (never restarted: it used to rewind to the
+  up-to-5-s-old saved position). `toggleNowPlaying()` = the bar's button, whatever is loaded. `buttonLabel` says "Pause"
+  only for the item that plays; `followTransition` moves a card to the next item only when *its* item advanced
+  (auto-advance, Next, notification) — a card opened on another item stays put (bug: while A played, row B opened A).
+  Logcat: `vsum.Sync: open <id>: card only` / `play <id> from Ns` / `play <id>: paused` / `play <id>: resumed in place` /
+  `play <id>: already playing, navigate only`.
 - **Now-playing bar** on the queue, under the header: "Now playing / Paused · title" with a **Play/Pause** button, shown
   whenever the controller has a media item. Tapping the title opens the player (NavigateOnly). The button is
   `ListenViewModel.togglePlayPause`, the same `MediaController` call the player screen uses, and the playing state

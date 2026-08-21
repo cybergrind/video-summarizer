@@ -7,12 +7,14 @@ import dev.vsum.listen.sync.SyncStore
 
 /**
  * Skip / un-skip an item. Skipping persists the flag and queues one `skip` event (the server retires the item from
- * future manifests; the row stays visible and un-skippable locally until the next sync prunes it). Un-skipping is
- * local only: there is no server-side un-skip, the next accepted sync removes the row anyway.
+ * future manifests; the row stays visible and un-skippable locally until the next sync evicts it) and deletes the
+ * local audio so the quota is freed immediately. Un-skipping is local only: the next sync re-downloads the audio.
  */
 suspend fun applySkip(store: SyncStore, item: Item, device: String, skipped: Boolean) {
     if (item.skipped == skipped) return
-    store.upsert(listOf(item.copy(skipped = skipped)))
+    // skipping releases the storage quota at once (Sync would evict it anyway); un-skip re-downloads on the next sync
+    if (skipped) item.audioPath?.let { java.io.File(it).delete() }
+    store.upsert(listOf(if (skipped) item.copy(skipped = true, audioPath = null) else item.copy(skipped = false)))
     if (skipped) store.addEvent(Events.skip(item.id, device))
 }
 
