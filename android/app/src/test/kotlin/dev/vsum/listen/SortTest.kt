@@ -42,4 +42,19 @@ class SortTest {
         assertEquals(QueueSort(), QueueSort.parse(null))
         assertEquals(QueueSort(), QueueSort.parse("nonsense"))
     }
+
+    @Test
+    fun addedNewestFirstBlankLastTiesByPriority() {
+        val added = listOf(
+            item("a-mid", priority = 1).copy(addedAt = "2026-08-20T10:00:00Z"),
+            item("a-new").copy(addedAt = "2026-08-21T09:00:00Z"),
+            item("a-none", priority = 0).copy(addedAt = ""),
+            item("same-p2", priority = 2).copy(addedAt = "2026-08-19T08:00:00Z"),
+            item("same-p1", priority = 1).copy(addedAt = "2026-08-19T08:00:00Z"),
+        )
+        assertEquals(listOf("a-new", "a-mid", "same-p1", "same-p2", "a-none"), queueOrder(added, QueueSort(SortMode.ADDED)).map { it.id })
+        assertEquals(listOf("same-p1", "same-p2", "a-mid", "a-new", "a-none"), queueOrder(added, QueueSort(SortMode.ADDED, reversed = true)).map { it.id })
+        assertEquals(QueueSort(SortMode.ADDED, reversed = true), QueueSort.parse("added:rev"))
+        assertEquals("added:rev", QueueSort(SortMode.ADDED, reversed = true).key)
+    }
 }

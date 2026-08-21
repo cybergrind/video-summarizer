@@ -160,7 +160,16 @@ val MIGRATION_9_10 = object : Migration(9, 10) {
     }
 }
 
-@Database(entities = [Item::class, Event::class, AudioUpload::class, RemoteEvent::class], version = 10, exportSchema = false)
+/** v11: when the phone first saw each item (ISO instant, "" = unknown for rows older than this version). */
+const val ITEMS_V11_SQL = "ALTER TABLE items ADD COLUMN addedAt TEXT NOT NULL DEFAULT ''"
+
+val MIGRATION_10_11 = object : Migration(10, 11) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(ITEMS_V11_SQL)
+    }
+}
+
+@Database(entities = [Item::class, Event::class, AudioUpload::class, RemoteEvent::class], version = 11, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun items(): ItemDao
     abstract fun events(): EventDao
@@ -170,7 +179,7 @@ abstract class AppDatabase : RoomDatabase() {
     companion object {
         fun open(context: Context): AppDatabase =
             Room.databaseBuilder(context, AppDatabase::class.java, "listen.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10).build()
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11).build()
     }
 }
 

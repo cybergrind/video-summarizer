@@ -466,4 +466,15 @@ class SyncTest {
         assertEquals(emptyList<String>(), dev.vsum.listen.logic.listFrom(store.items["a"]!!.reasonTags))
         assertTrue(File(store.items["a"]!!.audioPath!!).exists())
     }
+
+    @Test
+    fun mergeKeepsFirstAddedAtAcrossResyncs() {
+        val t1 = java.time.Instant.parse("2026-08-20T10:00:00Z")
+        val t2 = java.time.Instant.parse("2026-08-21T09:00:00Z")
+        val first = mergeManifest(emptyList(), parseManifest(manifest("a")), now = t1)
+        assertEquals("2026-08-20T10:00:00Z", first.single().addedAt)
+        val again = mergeManifest(first, parseManifest(manifest("a", "b")), now = t2).associateBy { it.id }
+        assertEquals("2026-08-20T10:00:00Z", again["a"]!!.addedAt)   // the first sighting sticks
+        assertEquals("2026-08-21T09:00:00Z", again["b"]!!.addedAt)   // a new id is stamped with this sync's time
+    }
 }

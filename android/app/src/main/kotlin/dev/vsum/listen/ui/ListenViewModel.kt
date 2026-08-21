@@ -27,6 +27,7 @@ import dev.vsum.listen.logic.playAction
 import dev.vsum.listen.logic.playerAction
 import dev.vsum.listen.logic.MicState
 import dev.vsum.listen.logic.QueueSort
+import dev.vsum.listen.logic.SortScrollReset
 import dev.vsum.listen.logic.micState
 import dev.vsum.listen.logic.onMicPress
 import dev.vsum.listen.logic.RatingDebouncer
@@ -59,7 +60,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -76,6 +77,9 @@ sealed interface Screen {
     data object Asks : Screen
 }
 
+/** The queue list together with the sort it was ordered by. */
+data class OrderedQueue(val sort: QueueSort, val items: List<Item>)
+
 class ListenViewModel(app: Application) : AndroidViewModel(app) {
     private val listenApp = app as ListenApp
     val db = listenApp.db
@@ -86,14 +90,12 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
     val queueListState = LazyListState()
     /** The queue's sort control; persisted, applied to the list, the playlist and the Continue card alike. */
     val sort = MutableStateFlow(QueueSort.parse(settings.queueSort))
-    /** Sorted by [queueOrder] for the current [sort] (the DAO orders by the default; sorting here keeps the rule in one place). */
-    val items = db.items().observe().combine(sort) { list, s -> queueOrder(list, s) }
-        // A sort change must show the new top: LazyColumn otherwise keeps the previously-top row anchored
-        // across the reorder and the list looks unchanged. Done here, on the emission itself, so it cannot
-        // race the relayout (scrollToItem forgets the anchored key).
-        .onEach { if (scrollToTopOnNextOrder) { scrollToTopOnNextOrder = false; queueListState.scrollToItem(0) } }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
-    private var scrollToTopOnNextOrder = false
+    /** Sorted by [queueOrder] for the current [sort] (the DAO orders by the default; sorting here keeps the rule in one place), tagged with that sort. */
+    val orderedQueue = db.items().observe().combine(sort) { list, s -> OrderedQueue(s, queueOrder(list, s)) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, OrderedQueue(sort.value, emptyList()))
+    val items = orderedQueue.map { it.items }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    /** Armed by [setSort]; QueueScreen scrolls to the top once the list for the new sort has composed (see [SortScrollReset]). */
+    val scrollReset = SortScrollReset()
     val pendingEvents = db.events().observePending().stateIn(viewModelScope, SharingStarted.Eagerly, 0)
     val pendingUploads = db.uploads().observePending().stateIn(viewModelScope, SharingStarted.Eagerly, 0)
     val uploads = db.uploads().observe().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -210,7 +212,7 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
     fun setSort(s: QueueSort) {
         sort.value = s
         settings.queueSort = s.key
-        scrollToTopOnNextOrder = true  // see `items`
+        scrollReset.onSortChanged(s)
         refreshPlaylist()
     }
 

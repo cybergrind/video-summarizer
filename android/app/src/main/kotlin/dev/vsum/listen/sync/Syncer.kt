@@ -15,6 +15,7 @@ import dev.vsum.listen.model.segmentsJson
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.time.Instant
 
 data class SyncResult(
     val pushed: Int = 0,
@@ -30,9 +31,10 @@ data class SyncResult(
 const val ONE_GB = 1024L * 1024 * 1024
 const val VERDICT_SKIP = "skip"
 
-/** Merge a fresh manifest into local rows: server fields win, local files/playback state are kept. */
-fun mergeManifest(local: List<Item>, manifest: List<ManifestItem>): List<Item> {
+/** Merge a fresh manifest into local rows: server fields win, local files/playback state are kept; a new id is stamped addedAt = [now]. */
+fun mergeManifest(local: List<Item>, manifest: List<ManifestItem>, now: Instant = Instant.now()): List<Item> {
     val byId = local.associateBy { it.id }
+    val addedNow = now.toString()
     return manifest.mapIndexed { index, m ->
         val old = byId[m.id]
         Item(
@@ -56,6 +58,7 @@ fun mergeManifest(local: List<Item>, manifest: List<ManifestItem>): List<Item> {
             tags = old?.tags ?: "", disputed = old?.disputed ?: false,
             reasonTags = listJson(m.reasonTags), assessTags = listJson(m.assessTags), overlaps = listJson(m.overlaps), links = listJson(m.links),
             segments = segmentsJson(m.segments),
+            addedAt = old?.addedAt ?: addedNow,
         )
     }
 }

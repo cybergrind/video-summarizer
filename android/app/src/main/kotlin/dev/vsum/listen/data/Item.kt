@@ -54,4 +54,6 @@ data class Item(
     val links: String = "[]",
     /** JSON array of [dev.vsum.listen.model.Segment] (v9): ad spans the player auto-skips; replaced on every sync. */
     val segments: String = "[]",
+    /** ISO-8601 instant of the first sync that delivered this id (v11); "" for rows that predate it (sorted last by ADDED). */
+    val addedAt: String = "",
 )

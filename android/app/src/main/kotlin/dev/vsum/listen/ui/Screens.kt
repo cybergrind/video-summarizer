@@ -108,7 +108,10 @@ fun ListenUi(vm: ListenViewModel) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QueueScreen(vm: ListenViewModel) {
-    val items by vm.items.collectAsStateWithLifecycle()
+    val ordered by vm.orderedQueue.collectAsStateWithLifecycle()
+    val items = ordered.items
+    // After a sort change, jump to the new top once the re-ordered list has composed (a first composition or a sync refresh keeps the position).
+    LaunchedEffect(ordered) { if (vm.scrollReset.consume(ordered.sort)) vm.queueListState.scrollToItem(0) }
     val pending by vm.pendingEvents.collectAsStateWithLifecycle()
     val pendingUploads by vm.pendingUploads.collectAsStateWithLifecycle()
     val sort by vm.sort.collectAsStateWithLifecycle()
@@ -189,14 +192,14 @@ private fun NowPlayingBar(vm: ListenViewModel, items: List<Item>) {
     HorizontalDivider()
 }
 
-/** Sort control: priority (default) · rating · age, each tap-able again to reverse. */
+/** Sort control: priority (default) · rating · age · added, each tap-able again to reverse. */
 @Composable
 private fun SortBar(sort: QueueSort, onChange: (QueueSort) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("Sort:", style = MaterialTheme.typography.labelSmall)
         SortMode.entries.forEach { mode ->
             val active = sort.mode == mode
-            val label = when (mode) { SortMode.PRIORITY -> "priority"; SortMode.RATING -> "rating"; SortMode.AGE -> "age" }
+            val label = when (mode) { SortMode.PRIORITY -> "priority"; SortMode.RATING -> "rating"; SortMode.AGE -> "age"; SortMode.ADDED -> "added" }
             TextButton(
                 onClick = { onChange(if (active) sort.copy(reversed = !sort.reversed) else QueueSort(mode)) },
                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),

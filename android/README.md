@@ -27,7 +27,7 @@ segments (SponsorBlock / LLM marks from the manifest) while playing.
 cd android
 echo "sdk.dir=$HOME/Android/Sdk" > local.properties        # not committed
 export JAVA_HOME=/opt/android-studio/jbr
-./gradlew :app:testDebugUnitTest     # 158 JVM tests (manifest parsing, events, queue/playlist/resume, playback decisions, sort modes, skip events, age label + published_at, retirement fold + prune,
+./gradlew :app:testDebugUnitTest     # 166 JVM tests (manifest parsing, events, queue/playlist/resume, playback decisions, sort modes + added-at, sort scroll reset, skip events, age label + published_at, retirement fold + prune,
                                      #  sync with MockWebServer, feedback events/tags/dispute, voice-note upload state machine + multipart, ask status /
                                      #  read-back / reopen, explainability parse/merge/evidence, rating debounce, pause/resume around recording, audio asks,
                                      #  ad segments: parse/persist/merge + SkipPolicy + caption)
@@ -76,9 +76,12 @@ audio ask (`kind=ask`, no video).
   (compact count "64k"/"1.2M" + bar relative to the most-viewed item in the queue); header shows
   "N h M min unplayed", last sync time, pending event count; Sync button with per-step progress.
   **Sort** bar: priority (default, the server's order) · rating (highest first, unrated last) · age (newest first,
-  unknown date last); tapping the active mode reverses it (unranked/unrated/undated stay last). The choice is persisted
-  (`Settings.queueSort`) and drives the list, the playlist and the Continue card alike (`logic/Sort.kt`). The list keeps
-  its scroll position across player/settings visits and sync refreshes (`LazyListState` lives in the view model).
+  unknown date last) · added (most recently synced onto the phone first; `Item.addedAt` is stamped on the first sync
+  that delivers an id, Room v11, rows older than that sort last); tapping the active mode reverses it
+  (unranked/unrated/undated stay last). The choice is persisted (`Settings.queueSort`) and drives the list, the
+  playlist and the Continue card alike (`logic/Sort.kt`). The list keeps its scroll position across player/settings
+  visits and sync refreshes (`LazyListState` lives in the view model); a sort change scrolls to the new top once the
+  re-ordered list has composed (`SortScrollReset`).
   System back / back gesture goes one screen up (summary → player → queue); only the queue screen leaves the app.
   **Pull down to refresh** on the queue and Asks lists runs the same action as the Sync button (events up, manifest / ask
   read-back down; `logic/PullRefresh.kt`, Material3 `PullToRefreshBox`): the indicator spins while a sync is in flight, a

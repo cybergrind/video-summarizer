@@ -3,7 +3,7 @@ package dev.vsum.listen.logic
 import dev.vsum.listen.data.Item
 import java.time.Instant
 
-enum class SortMode { PRIORITY, RATING, AGE }
+enum class SortMode { PRIORITY, RATING, AGE, ADDED }
 
 /** The queue's sort control: a mode plus "reversed". Unranked / unrated / undated rows stay last in both directions. */
 data class QueueSort(val mode: SortMode = SortMode.PRIORITY, val reversed: Boolean = false) {
@@ -33,4 +33,25 @@ fun queueComparator(sort: QueueSort): Comparator<Item> = when (sort.mode) {
     SortMode.RATING -> compareBy<Item, Int?>(primary(!sort.reversed)) { it.rating }.then(priorityComparator(false))
     // newest first (reverse: oldest first) by the full instant when known, else the upload day at 00:00 UTC; unknown last either way
     SortMode.AGE -> compareBy<Item, Instant?>(primary(!sort.reversed)) { publishedInstant(it.published, it.publishedAt) }.then(priorityComparator(false))
+    // most recently synced onto the phone first (reverse: oldest first); rows from before addedAt existed ("") last either way
+    SortMode.ADDED -> compareBy<Item, String?>(primary(!sort.reversed)) { it.addedAt.ifEmpty { null } }.then(priorityComparator(false))
+}
+
+/**
+ * Scroll-to-top after a sort change. LazyColumn keeps the previously-top row anchored across a reorder, so the list would
+ * look unchanged; scrolling must happen after the list ordered by the new sort has composed (earlier, the relayout
+ * forgets the anchored key again). [onSortChanged] arms it; [consume] fires once, only for the list of that sort.
+ * A first composition or a data refresh under an unchanged sort never scrolls.
+ */
+class SortScrollReset {
+    private var pendingFor: QueueSort? = null
+
+    fun onSortChanged(sort: QueueSort) { pendingFor = sort }
+
+    /** @param delivered the sort the just-composed list was ordered by; true = scroll to the top now (exactly once per change). */
+    fun consume(delivered: QueueSort): Boolean {
+        if (pendingFor != delivered) return false
+        pendingFor = null
+        return true
+    }
 }
