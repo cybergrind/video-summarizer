@@ -99,7 +99,7 @@ def test_fetch_sponsorblock_uses_hash_prefix_and_filters_video():
     assert segs[0]['source'] == 'sponsorblock'
     assert segs[0]['category'] == 'sponsor'
     assert segs[0]['confidence'] == pytest.approx(0.9)  # 0.6 + 3 votes * 0.1
-    assert segs[1]['confidence'] == 1.0  # locked
+    assert segs[1]['confidence'] == pytest.approx(1.0)  # locked
 
 
 def test_fetch_sponsorblock_404_means_no_data():
@@ -179,9 +179,9 @@ def test_normalize_sorts_merges_clamps():
         (95.0, 100.0, 'outro'),
     ]
     merged = out[1]
-    assert merged['confidence'] == 0.9
+    assert merged['confidence'] == pytest.approx(0.9)
     assert merged['label'] == 'Acme'
-    assert out[0]['confidence'] == 1.0
+    assert out[0]['confidence'] == pytest.approx(1.0)
     assert normalize([{'start_s': 0, 'end_s': 2.9, 'category': 'sponsor'}], None) == []
 
 
@@ -214,7 +214,7 @@ def test_normalize_llm_validates():
         (400.0, 500.0, 'selfpromo', 'llm'),
     ]
     assert out[0]['label'] == 'Acme VPN'
-    assert out[0]['confidence'] == 0.8
+    assert out[0]['confidence'] == pytest.approx(0.8)
     assert normalize_llm({'nope': 1}, 500.0) is None
     assert normalize_llm([], 500.0) is None
     many = {'segments': [{'start_s': i * 10, 'end_s': i * 10 + 5, 'category': 'sponsor'} for i in range(40)]}
@@ -238,7 +238,7 @@ def test_llm_fallback_runs_only_without_sponsorblock_ads(tmp_path: Path, monkeyp
     data = json.loads((d2 / SEGMENTS_JSON).read_text())
     assert data['llm'] == 'done'
     assert [(s['category'], s['source']) for s in data['segments']] == [('sponsor', 'llm'), ('outro', 'sponsorblock')]
-    assert data['segments'][0]['end_s'] == 30.0
+    assert data['segments'][0]['end_s'] == pytest.approx(30.0)
     # and it is not called again on a later pass
     extract_segments(d2, llm=True, http_get=_sb([outro_only]))
     assert len(runner.calls) == 1
@@ -350,5 +350,5 @@ def test_load_segments_and_manifest_field(tmp_path: Path):
     client = TestClient(create_app(out))
     items = {i['id']: i for i in client.get('/api/manifest?device=pixel').json()}
     assert items['abc123']['segments'] == load_segments(d)
-    assert items['abc123']['segments'][0]['start_s'] == 10.0
+    assert items['abc123']['segments'][0]['start_s'] == pytest.approx(10.0)
     assert items['noseg']['segments'] == []

@@ -267,3 +267,20 @@ def test_profile_search_queries_this_week_per_area(tmp_path: Path):
     assert 'AI bubble' in (rows[0].evidence or '')
     assert [c[-1] for c in ctx.calls] == [url, sources.SEARCH_WEEK_URL.format(query='GregTech')]
     assert all('sp=CAISAggD' in c[-1] for c in ctx.calls)
+
+
+def test_parse_rss_keeps_full_published_timestamp():
+    rows = sources.parse_rss(RSS, 'rss:theo')
+    assert rows[0].published == '2026-08-19'
+    assert rows[0].published_at == '2026-08-19T10:00:00+00:00'
+    assert rows[0].row()['published_at'] == '2026-08-19T10:00:00+00:00'
+
+
+def test_dedupe_fills_published_at_from_the_other_source():
+    a = sources.Candidate(id='v', title='t', source='ytsubs')
+    b = sources.Candidate(
+        id='v', title='t', source='rss:x', published='2026-08-19', published_at='2026-08-19T10:00:00+00:00'
+    )
+    merged = sources.dedupe([a, b])
+    assert merged[0].published_at == '2026-08-19T10:00:00+00:00'
+    assert merged[0].published == '2026-08-19'

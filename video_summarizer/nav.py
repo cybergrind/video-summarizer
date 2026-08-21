@@ -3,7 +3,7 @@
 for the intermediate artifacts inside any item directory."""
 
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
 from fastapi import HTTPException
@@ -75,6 +75,25 @@ def list_dir(out_root: Path, rel: str) -> list[dict]:
 # ----------------------------------------------------------------------------- nav tree
 
 
+def published_at(*records: dict) -> str | None:
+    """Full publication instant (ISO-8601 UTC) for a video: the first `published_at` any record
+    carries (curator.json before meta.json), else the first `upload_date` (YYYYMMDD) at 00:00 UTC
+    -- a day-only fallback, so the phone's age label can be up to 24 h too old then; None when
+    nothing is known."""
+    for rec in records:
+        value = rec.get('published_at')
+        if isinstance(value, str) and value:
+            return value
+    for rec in records:
+        day = str(rec.get('upload_date') or '')
+        if len(day) == 8 and day.isdigit():
+            try:
+                return datetime.strptime(day, '%Y%m%d').replace(tzinfo=UTC).isoformat()
+            except ValueError:
+                continue
+    return None
+
+
 def _read_json(path: Path) -> dict:
     try:
         data = json.loads(path.read_text())
@@ -141,6 +160,7 @@ def _item(out_root: Path, run_dir: Path, processing: set[str], title_of) -> dict
         'assess_reason': assessed.get('reason'),
         'views': curator.get('view_count'),
         'published': curator.get('upload_date') or meta.get('upload_date'),
+        'published_at': published_at(curator, meta),
         'duration': _duration(run_dir) or curator.get('duration'),
         'files': sorted(p.name for p in run_dir.iterdir() if p.is_file()),
     }
@@ -183,4 +203,47 @@ def build_nav(out_root: Path, processing: set[str], title_of) -> dict:
             )
     # newest day first, and within a day newest launch first (dir names carry only the date)
     runs.sort(key=lambda r: (r['name'][:10], r['started']), reverse=True)
-    return {'mine': mine, 'runs': runs}
+    return {'mine': mine, 'runs': runs, 'kb': _kb(out_root)}
+
+
+def _front_matter(path: Path) -> dict[str, str]:
+    """Top-level `key: value` pairs of a note's YAML front matter (no nesting needed here)."""
+    out: dict[str, str] = {}
+    try:
+        with path.open(encoding='utf-8') as fh:
+            if fh.readline().rstrip('\n') != '---':
+                return out
+            for line in fh:
+                if line.rstrip('\n') == '---':
+                    break
+                key, sep, value = line.partition(':')
+                if sep and key.strip():
+                    out[key.strip()] = value.strip().strip('"')
+    except OSError:
+        pass
+    return out
+
+
+def _kb(out_root: Path) -> dict:
+    """Knowledge-base entry points for the sidebar: research notes (newest first) and the vault dirs."""
+    kb = out_root / 'kb'
+    research = []
+    for note in (kb / 'research').glob('*.md') if (kb / 'research').is_dir() else []:
+        fm = _front_matter(note)
+        research.append(
+            {
+                'name': note.name,
+                'path': note.relative_to(out_root).as_posix(),
+                'title': fm.get('question') or note.stem,
+                'kind': fm.get('kind'),
+                'date': fm.get('date') or _iso(note.stat().st_mtime)[:10],
+                'candidates': int(fm['candidates']) if fm.get('candidates', '').isdigit() else None,
+                'agreed': int(fm['agreed']) if fm.get('agreed', '').isdigit() else None,
+                'agents': fm.get('agents', '').strip('[]'),
+                'mtime': note.stat().st_mtime,
+            }
+        )
+    research.sort(key=lambda n: n['mtime'], reverse=True)
+    dirs = [d for d in ('asks', 'topics', 'channels', 'videos') if (kb / d).is_dir()]
+    files = [f for f in ('profile.md', 'rules.md') if (kb / f).is_file()]
+    return {'present': kb.is_dir(), 'research': research, 'dirs': dirs, 'files': files}

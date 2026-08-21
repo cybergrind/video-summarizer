@@ -54,6 +54,7 @@ class Candidate:
     channel_id: str | None = None
     url: str = ''
     published: str | None = None  # YYYY-MM-DD
+    published_at: str | None = None  # full ISO-8601 UTC timestamp when the source has one (RSS <published>)
     duration: int | None = None  # seconds; None = unknown (probed later)
     source: str = ''  # comma-joined after dedupe, e.g. "rss:theo,ytsubs"
     evidence: str | None = None
@@ -77,6 +78,7 @@ class Candidate:
             'url': self.url,
             'duration': self.duration,
             'published': self.published,
+            'published_at': self.published_at,
             'sources': self.sources,
             'evidence': self.evidence,
         }
@@ -158,6 +160,7 @@ def parse_rss(xml: bytes, source: str) -> list[Candidate]:
         if not vid:
             continue
         link = entry.find('a:link', NS)
+        published = entry.findtext('a:published', default='', namespaces=NS) or ''
         out.append(
             Candidate(
                 id=vid,
@@ -165,7 +168,8 @@ def parse_rss(xml: bytes, source: str) -> list[Candidate]:
                 channel=_na(entry.findtext('a:author/a:name', default='', namespaces=NS)),
                 channel_id=_na(entry.findtext('yt:channelId', default='', namespaces=NS)),
                 url=(link.get('href') if link is not None else None) or WATCH_URL.format(vid=vid),
-                published=(entry.findtext('a:published', default='', namespaces=NS) or '')[:10] or None,
+                published=published[:10] or None,
+                published_at=published or None,
                 source=source,
             )
         )
@@ -398,7 +402,7 @@ def dedupe(cands: list[Candidate]) -> list[Candidate]:
         cur.source = ','.join(sorted({*cur.sources, *c.sources}))
         if c.evidence and c.evidence not in (cur.evidence or ''):
             cur.evidence = f'{cur.evidence} | {c.evidence}' if cur.evidence else c.evidence
-        for name in ('channel', 'channel_id', 'published', 'duration', 'lang'):
+        for name in ('channel', 'channel_id', 'published', 'published_at', 'duration', 'lang'):
             if getattr(cur, name) is None and getattr(c, name) is not None:
                 setattr(cur, name, getattr(c, name))
     return list(by_id.values())

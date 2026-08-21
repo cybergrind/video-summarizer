@@ -29,7 +29,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from video_summarizer import kb, sources
-from video_summarizer.download import DEFAULT_COOKIES_FROM_BROWSER, _base_args, download_audio
+from video_summarizer.download import DEFAULT_COOKIES_FROM_BROWSER, _base_args, download_audio, iso_utc
 from video_summarizer.feedback import history_lines, load_events
 from video_summarizer.jobs import JobBusy, job_lock
 from video_summarizer.kb import KB_DIR, slugify
@@ -41,7 +41,11 @@ from video_summarizer.summarize import DEFAULT_AGENT_CMD
 log = logging.getLogger(__name__)
 
 FLAT_FMT = '%(id)s\t%(channel)s\t%(duration)s\t%(view_count)s\t%(title)s'
-PROBE_FMT = '%(id)s\t%(upload_date)s\t%(view_count)s\t%(duration)s\t%(channel)s\t%(title)s'
+PROBE_FMT = (
+    '%(id)s\t%(upload_date)s\t%(view_count)s\t%(duration)s\t%(channel)s\t%(title)s'
+    '\t%(timestamp)s\t%(release_timestamp)s'
+)
+FRESH_HOURS = 48  # the picker's `fresh_share` floor counts items published within this window
 TRENDS_RSS = 'https://trends.google.com/trending/rss?geo={geo}'
 PROMPTS = Path(__file__).parent / 'recommend_prompts'
 
@@ -127,13 +131,14 @@ def probe(ids: list[str], workers: int = 6, chunk: int = PROBE_CHUNK) -> dict[st
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         for lines in pool.map(one, chunks):
             for line in lines:
-                parts = line.split('\t', 5)
-                if len(parts) != 6:
+                parts = line.split('\t', 7)
+                if len(parts) != 8:
                     continue
-                vid, date, views, duration, channel, title = parts
+                vid, date, views, duration, channel, title, ts, release_ts = parts
                 out[vid] = {
                     'id': vid,
                     'upload_date': None if date == 'NA' else date,
+                    'published_at': iso_utc(ts) or iso_utc(release_ts),
                     'view_count': _num(views),
                     'duration': _num(duration),
                     'channel': None if channel == 'NA' else channel,
@@ -374,10 +379,40 @@ def extra_candidates(
     return _cached(run_dir, 'candidates_extra.json', make)
 
 
-def _fmt_row(r: dict) -> str:
+def published_instant(r: dict) -> datetime | None:
+    """Best publication instant of a candidate row: `published_at` (ISO), else `upload_date`
+    (YYYYMMDD) / `published` (YYYY-MM-DD) at 00:00 UTC; None when nothing is known."""
+    raw = r.get('published_at')
+    if isinstance(raw, str) and raw:
+        try:
+            dt = datetime.fromisoformat(raw.replace('Z', '+00:00'))
+            return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+        except ValueError:
+            pass
+    day = str(r.get('upload_date') or r.get('published') or '').replace('-', '')[:8]
+    if len(day) == 8 and day.isdigit():
+        try:
+            return datetime.strptime(day, '%Y%m%d').replace(tzinfo=UTC)
+        except ValueError:
+            return None
+    return None
+
+
+def age_label(r: dict, now: datetime) -> str:
+    """'5h ago' / '3d ago' for the ranker's candidate line; '?' when the publication time is unknown."""
+    then = published_instant(r)
+    if then is None:
+        return '?'
+    hours = max(0, int((now - then).total_seconds() // 3600))
+    return f'{hours}h ago' if hours < 24 else f'{hours // 24}d ago'
+
+
+def _fmt_row(r: dict, now: datetime | None = None) -> str:
     mins = (r.get('duration') or 0) // 60
+    now = now or datetime.now(UTC)
     return (
-        f'- id={r["id"]} | {r.get("upload_date")} | {mins} min | {r.get("view_count")} views | '
+        f'- id={r["id"]} | {r.get("published_at") or r.get("upload_date")} | {age_label(r, now)} | {mins} min | '
+        f'{r.get("view_count")} views | '
         f'{r.get("channel")} | {r["title"]} | src={",".join(r["sources"])}'
         + (f' | evidence={r["evidence"]}' if r.get('evidence') else '')
     )
@@ -472,6 +507,7 @@ def rank(
     batch_size: int = DEFAULT_BATCH,
     agent_cmd: str | None = None,
     workers: int = RANK_WORKERS,
+    now: datetime | None = None,
 ) -> list[dict]:
     """Stage 2: claude ranks the (stage-1 filtered) candidates over the vault context, in batches
     of `batch_size` (`workers` in parallel; a batch whose call fails twice is skipped, not fatal);
@@ -486,7 +522,7 @@ def rank(
         def prompt_for(batch: list[dict]) -> str:
             return template.format(
                 context=context_text or '(empty knowledge base)',
-                candidates='\n'.join(map(_fmt_row, batch)) or '(none)',
+                candidates='\n'.join(_fmt_row(r, now) for r in batch) or '(none)',
                 geo=geo,
                 topics=', '.join(known) or '(none yet — create sparingly)',
                 tags=', '.join(REASON_TAGS),
@@ -583,6 +619,8 @@ def pick(
     default_s: int = UNKNOWN_DURATION_S,
     max_per_channel: int | None = 2,
     long_share: float = 0.4,
+    fresh_share: float = 0.5,
+    now: datetime | None = None,
 ) -> list[dict]:
     """Fill an hours budget with `explore` of it reserved for explore/off-profile picks (unused
     reserve flows back) and at most `max_per_channel` items per channel (None/0 = no cap).
@@ -590,11 +628,19 @@ def pick(
     represented topic / source family / duration-bin bucket, so a queue is not three videos from
     one feed on one topic, nor five hour-long podcasts; items longer than an hour may together take
     at most `long_share` of the budget (so one 2-hour talk cannot eat half the queue); when only
-    one bucket is left this is plain best-by-priority first fit. Returns every row,
-    in priority order, with `summarize` (chosen) and `explore` set."""
+    one bucket is left this is plain best-by-priority first fit. Freshness: at least `fresh_share`
+    of the main (non-explore) budget is filled first from items published within FRESH_HOURS (when
+    that many exist; otherwise whatever fresh items there are), and equal priorities break
+    newest-first. Returns every row, in priority order, with `summarize` (chosen) and `explore` set."""
     budget = hours * 3600
     reserve = budget * max(0.0, min(1.0, explore))
-    rows = sorted(({**r, 'summarize': False} for r in ranked), key=_prio)
+    now = now or datetime.now(UTC)
+
+    def _recency(r: dict) -> float:  # newer first: negative seconds since publication, unknown last
+        then = published_instant(r)
+        return -(then.timestamp()) if then else float('inf')
+
+    rows = sorted(({**r, 'summarize': False} for r in ranked), key=lambda r: (*_prio(r), _recency(r)))
     for r in rows:
         r['explore'] = bool(r.get('explore')) or bool(EXPLORE_TAGS & set(r.get('reason_tags') or []))
     by_channel: Counter[str] = Counter()
@@ -642,7 +688,10 @@ def pick(
         return duration_bin(r.get('duration'), default_s) == DURATION_BINS[-1][1]
 
     main = [r for r in rows if not r['explore']]
-    left = fill(main, budget - reserve)
+    fresh_floor = (budget - reserve) * max(0.0, min(1.0, fresh_share))
+    fresh = [r for r in main if (then := published_instant(r)) and now - then <= timedelta(hours=FRESH_HOURS)]
+    left = fill(fresh, fresh_floor) + (budget - reserve - fresh_floor)
+    left = fill(main, left)
     left = fill([r for r in rows if r['explore']], reserve + left)
     fill(main, left)
     log.info('picked %d of %d; diversity: %s', sum(r['summarize'] for r in rows), len(rows), diversity_line(rows))
@@ -702,6 +751,7 @@ CURATOR_KEYS = (
     'channel',
     'view_count',
     'upload_date',
+    'published_at',
     'duration',
     'reason',
     'reason_tag',
@@ -1028,6 +1078,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument('--hours', type=float, default=5.0, help='listening budget the picker fills (default 5.0)')
     ap.add_argument('--explore', type=float, default=0.15, help='share of the budget for explore picks (0.15)')
     ap.add_argument(
+        '--fresh-share',
+        type=float,
+        default=0.5,
+        help=f'floor share of the budget filled first from items under {FRESH_HOURS} h old (0.5; 0 = off)',
+    )
+    ap.add_argument(
         '--max-per-channel',
         type=int,
         default=2,
@@ -1093,8 +1149,11 @@ def _main(argv: list[str] | None = None) -> int:
         known_topics=known_topics,
         batch_size=args.batch,
         agent_cmd=args.agent_cmd,
+        now=today,
     )
-    picks = pick(ranked, args.hours, args.explore, max_per_channel=args.max_per_channel)
+    picks = pick(
+        ranked, args.hours, args.explore, max_per_channel=args.max_per_channel, fresh_share=args.fresh_share, now=today
+    )
     save_picks(run_dir, picks)
     if args.summarize != 0:
         summarize_picks(

@@ -201,13 +201,13 @@ def propose_rules(rows: list[dict], min_count: int = RULE_MIN_COUNT) -> list[str
         chan = slugify(r['channel']) if r['channel'] else None
         low = r['rating'] is not None and r['rating'] <= BAD_RATING
         if chan and 'clickbait' in r['tags']:
-            hits[('channel', chan, 'tag clickbait')].append(r['id'])
+            hits['channel', chan, 'tag clickbait'].append(r['id'])
         if chan and low:
-            hits[('channel', chan, f'rated <={BAD_RATING}')].append(r['id'])
+            hits['channel', chan, f'rated <={BAD_RATING}'].append(r['id'])
         if r['topic'] and 'too-basic' in r['tags']:
-            hits[('topic', r['topic'], 'tag too-basic')].append(r['id'])
+            hits['topic', r['topic'], 'tag too-basic'].append(r['id'])
         if r['topic'] and low:
-            hits[('topic', r['topic'], f'rated <={BAD_RATING}')].append(r['id'])
+            hits['topic', r['topic'], f'rated <={BAD_RATING}'].append(r['id'])
     # Two lines per proposal: the evidence as a `#` comment, then the rule exactly as rules.md
     # wants it (sources.parse_rules strips comments, so pasting both lines is safe).
     return [

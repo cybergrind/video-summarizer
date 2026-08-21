@@ -7,7 +7,8 @@ liked/disliked examples, open asks, and a history-derived profile.
 {context}
 
 ## Candidates
-One per line: id | upload date | minutes | views | channel | title | src=<source tags> | evidence.
+One per line: id | published (ISO timestamp, or the upload day) | age (hours/days since
+publication, `?` = unknown) | minutes | views | channel | title | src=<source tags> | evidence.
 Source tags: `ytrec`/`ytsubs` (YouTube feeds), `rss:<channel>`, `trusted:<channel>`,
 `backcatalog:<channel>`, `related:<id>`, `search:<profile-area>` (this week's YouTube search for
 a profile interest area), `research:<agent>` (an agent found it on the open
@@ -36,6 +37,9 @@ not a shortlist. Rules:
   someone in {geo}, a new angle on an adjacent topic) and tag them `explore` — the picker
   reserves a slot for them.
 - Audio-friendliness matters: talk/news/analysis over visual-only content.
+- Freshness: with comparable interest, prefer the newer candidate (look at the age column) —
+  the listener syncs daily and wants today's material first; news older than two days is
+  rarely worth a slot, while evergreen deep dives may be ranked on merit regardless of age.
 
 Each element:
 {{"priority": 1, "id": "...", "topic": "<slug>", "reason_tags": ["..."], "reason": "one sentence, English, concrete", "links": ["topics/<slug>", "videos/<id>"]}}

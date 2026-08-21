@@ -216,6 +216,19 @@ def test_manifest_lists_agent_items(out_root: Path):
     assert item['summary_url'] == '/out/agents/2026-08-20-d529/abc123-some-slug/summary.html'
     assert item['position_s'] == 0
     assert item['notes'] == []
+    assert item['rating'] is None
+
+
+def test_manifest_carries_effective_rating(out_root: Path):
+    _make_agent_item(out_root, '2026-08-20-d529', 'abc123-some-slug', 'Hello', audio=b'12345')
+    client = TestClient(create_app(out_root))
+    events = [
+        {'id': 'r1', 'ts': '2026-08-20T10:00:00Z', 'video': 'abc123', 'device': 'pixel', 'type': 'rating', 'value': 4},
+        {'id': 'r2', 'ts': '2026-08-20T11:00:00Z', 'video': 'abc123', 'device': 'tablet', 'type': 'rating', 'value': 9},
+    ]
+    assert client.post('/api/feedback/events', json=events).status_code == 200
+    # the latest rating from any device: a reinstalled or second phone can still sort by it
+    assert client.get('/api/manifest').json()[0]['rating'] == 9
 
 
 def test_manifest_includes_audio_only_items(out_root: Path):
@@ -386,7 +399,7 @@ def test_nav_groups_mine_and_runs(out_root: Path):
     assert run['items'][1]['verdict'] == 'demote'
     assert run['items'][1]['assessed_priority'] == 4
     assert run['items'][0]['verdict'] is None
-    assert run['items'][1]['duration'] == 61.2
+    assert run['items'][1]['duration'] == pytest.approx(61.2)
     assert 'summary.html' in run['items'][0]['files']
     assert nav['runs'][1]['items'] == []
 
@@ -425,11 +438,11 @@ def test_manifest_and_nav_fall_back_to_meta_upload_date_and_channel(out_root: Pa
 
 def test_index_shell_ships_age_formatter_fed_by_published(client: TestClient):
     """The sidebar/meta-strip age is computed client-side by `age()` (unit-tested
-    in tests/ui/age.test.mjs) from each nav item's `published` (YYYYMMDD)."""
+    in tests/ui/age.test.mjs) from each nav item's `published_at` (ISO), falling back to `published` (YYYYMMDD)."""
     page = client.get('/').text
     assert '// @age-start' in page
     assert '// @age-end' in page
-    assert 'age(it.published, null)' in page
+    assert 'age(it.published_at, it.published)' in page
 
 
 # --- discovery-design §7: audio notes, events listing, rebuild hook ---
@@ -469,7 +482,7 @@ def test_audio_upload_stores_file_and_appends_transcribed_note(out_root: Path):
     assert ev['type'] == 'audio_note'
     assert ev['text'] == 'the io_uring part is outdated'
     assert ev['lang'] == 'en'
-    assert ev['position_s'] == 760.5
+    assert ev['position_s'] == pytest.approx(760.5)
     assert ev['audio_path'] == body['audio_path']
     assert ev['ts'] == '2026-08-20T10:00:00Z'
     assert ev['device'] == 'pixel'
@@ -916,9 +929,12 @@ def test_ask_event_schedules_research_then_curate(out_root: Path):
     client, jobs = _jobs_client(out_root, calls)
     ev = {'id': 'a1', 'ts': '2026-08-21T10:00:00Z', 'video': None, 'device': 'p', 'type': 'ask', 'text': 'new stuff'}
     assert client.post('/api/feedback/events', json=[ev]).status_code == 200
-    _wait_for(lambda: len(calls) == 2)
+    _wait_for(lambda: len(calls) == 3)
     jobs.wait(3)
-    assert [c[0] for c in calls] == ['research', 'curate']
+    # curate immediately (new videos don't wait for research), one-question research, curate again
+    assert sorted(c[0] for c in calls[:2]) == ['curate', 'research']
+    assert calls[-1][0] == 'curate'
+    assert dict(calls)['research'] == {'questions': 1}
     # non-ask events do not trigger anything
     calls.clear()
     prog = {'id': 'p1', 'ts': '2026-08-21T10:00:01Z', 'video': 'v', 'device': 'p', 'type': 'progress', 'pos_s': 1}
@@ -939,9 +955,10 @@ def test_audio_ask_schedules_research_once_transcribed(out_root: Path):
         files={'audio': ('ask.m4a', b'\x00\x00\x00\x1cftypM4A ', 'audio/mp4')},
     )
     assert resp.status_code == 202
-    _wait_for(lambda: len(calls) == 2)
+    _wait_for(lambda: len(calls) == 3)
     jobs.wait(3)
-    assert [c[0] for c in calls] == ['research', 'curate']
+    assert [c[0] for c in calls].count('curate') == 2
+    assert 'research' in [c[0] for c in calls]
 
 
 def test_research_job_resolves_ask_with_ask_done(out_root: Path, monkeypatch):
@@ -1099,3 +1116,75 @@ def test_runs_within_a_day_sorted_by_start_time(tmp_path):
         os.utime(run, (1_000_000 + offset, 1_000_000 + offset))
     tree = nav.build_nav(tmp_path, set(), lambda _id: None)
     assert [r['name'] for r in tree['runs']] == ['2026-08-21-b', '2026-08-21-c', '2026-08-21-a', '2026-08-20-z']
+
+
+def test_manifest_and_nav_carry_published_at_with_midnight_fallback(out_root: Path):
+    full = _make_agent_item(out_root, 'r1', 'full-x', 'Full')
+    (full / 'curator.json').write_text('{"upload_date": "20260819", "published_at": "2026-08-19T17:45:00+00:00"}')
+    meta_only = _make_agent_item(out_root, 'r1', 'metats-y', 'Meta')
+    (meta_only / 'meta.json').write_text(
+        json.dumps(
+            {
+                'id': 'metats',
+                'title': 'Meta',
+                'url': 'u',
+                'upload_date': '20260818',
+                'published_at': '2026-08-18T06:00:00+00:00',
+            }
+        )
+    )
+    day_only = _make_agent_item(out_root, 'r1', 'day-z', 'Day')
+    (day_only / 'curator.json').write_text('{"upload_date": "20260817"}')
+    nothing = _make_agent_item(out_root, 'r1', 'none-w', 'None')
+    client = TestClient(create_app(out_root))
+
+    items = {i['id']: i for i in client.get('/api/manifest?device=pixel').json()}
+    assert (items['full']['published'], items['full']['published_at']) == ('20260819', '2026-08-19T17:45:00+00:00')
+    assert items['metats']['published_at'] == '2026-08-18T06:00:00+00:00'
+    assert (items['day']['published'], items['day']['published_at']) == ('20260817', '2026-08-17T00:00:00+00:00')
+    assert (items['none']['published'], items['none']['published_at']) == (None, None)
+    nav = {i['id']: i for i in client.get('/api/nav').json()['runs'][0]['items']}
+    assert nav['full-x']['published_at'] == '2026-08-19T17:45:00+00:00'
+    assert nav['day-z']['published_at'] == '2026-08-17T00:00:00+00:00'
+    assert nav['none-w']['published_at'] is None
+    assert nothing.is_dir()
+
+
+def test_index_shell_feeds_age_with_published_at_first(client: TestClient):
+    page = client.get('/').text
+    assert 'age(it.published_at, it.published)' in page
+
+
+def test_nav_lists_research_notes_newest_first(tmp_path):
+    from video_summarizer import nav
+
+    research = tmp_path / 'kb' / 'research'
+    research.mkdir(parents=True)
+    (tmp_path / 'kb' / 'topics').mkdir()
+    (tmp_path / 'kb' / 'profile.md').write_text('# me')
+    old = research / '2026-08-19-old.md'
+    old.write_text(
+        '---\ndate: 2026-08-19\nkind: ask\nquestion: old one\ncandidates: 3\nagreed: 1\n'
+        'agents: [claude, codex]\n---\nbody'
+    )
+    new = research / '2026-08-20-new.md'
+    new.write_text('---\ndate: 2026-08-20\nkind: topic\nquestion: "new one"\ncandidates: 5\nagreed: 0\n---\nbody')
+    import os
+
+    os.utime(old, (1_000_000, 1_000_000))
+    os.utime(new, (2_000_000, 2_000_000))
+    kb = nav.build_nav(tmp_path, set(), lambda _id: None)['kb']
+    assert kb['present']
+    assert (kb['dirs'], kb['files']) == (['topics'], ['profile.md'])
+    assert [n['title'] for n in kb['research']] == ['new one', 'old one']
+    assert kb['research'][1] | {'mtime': 0} == {
+        'name': '2026-08-19-old.md',
+        'path': 'kb/research/2026-08-19-old.md',
+        'title': 'old one',
+        'kind': 'ask',
+        'date': '2026-08-19',
+        'candidates': 3,
+        'agreed': 1,
+        'agents': 'claude, codex',
+        'mtime': 0,
+    }

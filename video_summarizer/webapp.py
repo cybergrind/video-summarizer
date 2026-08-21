@@ -20,6 +20,7 @@ from video_summarizer.feedback import (
     AUDIO_DIR,
     append_events,
     debounced,
+    effective_state,
     latest_positions,
     load_events,
     notes_by_video,
@@ -30,7 +31,7 @@ from video_summarizer.feedback import (
     validate_event,
 )
 from video_summarizer.jobs import JOB_KINDS, Jobs, schedule
-from video_summarizer.nav import build_nav, list_dir
+from video_summarizer.nav import build_nav, list_dir, published_at
 from video_summarizer.pipeline import process
 from video_summarizer.segments import load_segments
 from video_summarizer.summarize import looks_like_html
@@ -212,6 +213,7 @@ def _manifest_item(out_root: Path, run_dir: Path) -> dict | None:
         'channel': curator.get('channel') or info.get('channel'),
         'views': curator.get('view_count'),
         'published': curator.get('upload_date') or info.get('upload_date'),
+        'published_at': published_at(curator, info),
         'duration': _duration(run_dir) or curator.get('duration'),
         'bytes': audio.stat().st_size,
         'audio_url': f'/out/{path}/{AUDIO_NAME}',
@@ -232,6 +234,7 @@ def list_manifest(out_root: Path) -> list[dict]:
         return []
     events = load_events(out_root)
     retired, positions, notes = retired_ids(events), latest_positions(events), notes_by_video(events)
+    states = effective_state(events)
     items = []
     for run in sorted((d for d in agents.iterdir() if d.is_dir()), key=lambda d: d.name, reverse=True):
         for run_dir in sorted(d for d in run.iterdir() if d.is_dir()):
@@ -240,6 +243,8 @@ def list_manifest(out_root: Path) -> list[dict]:
                 continue
             item['position_s'] = positions.get(item['id'], 0)
             item['notes'] = notes.get(item['id'], [])
+            # the effective rating (any device), so a reinstalled / second phone can sort by it too
+            item['rating'] = states[item['id']].rating if item['id'] in states else None
             items.append(item)
     return items
 
@@ -339,8 +344,15 @@ def create_app(
     jobs = jobs if jobs is not None else Jobs(out_root)
     if jobs.on_done is None:
         jobs.on_done = lambda kind, ok: events_changed()  # research appends ask_done: refresh the vault
-    # Research the open asks, then curate (audio-first summaries) so the picks reach the manifest.
-    ask_received = debounced(lambda: jobs.submit('research', then=('curate', {})), delay=ask_delay)
+
+    # An ask must not wait for research: curate right away from what we already know (new
+    # videos within one curate), research the ask in parallel, then curate once more with the
+    # research notes in the vault. A second curate while one runs is queued, not lost.
+    def on_ask() -> None:
+        jobs.submit('curate', {})
+        jobs.submit('research', {'questions': 1}, then=('curate', {}))
+
+    ask_received = debounced(on_ask, delay=ask_delay)
     processing: set[str] = set()  # URLs currently being worked on (for live status)
 
     def after_events(events: list[dict]) -> None:

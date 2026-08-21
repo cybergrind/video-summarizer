@@ -48,3 +48,11 @@ test('published wins over fallback; garbage yields empty string', () => {
   assert.equal(age(undefined, undefined, NOW), '');
   assert.equal(age('2026081', null, NOW), '');
 });
+
+test('an ISO published_at wins over the YYYYMMDD fallback; the day is used only without it', () => {
+  assert.equal(age(iso(5 * H), '20260820', NOW), '5h ago');
+  assert.equal(age(iso(6 * H), null, NOW), '6h ago');
+  assert.equal(age(null, '20260819', NOW), '1d ago');
+  assert.equal(age('NA', '20260819', NOW), '1d ago');
+  assert.equal(age('garbage', null, NOW), '');
+});

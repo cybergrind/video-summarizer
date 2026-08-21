@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from video_summarizer import recommend
 from video_summarizer.feedback import history_lines
 
@@ -733,12 +735,12 @@ def test_variety_reports_shares_durations_and_source_families():
     assert v['picks'] == 4
     assert v['minutes'] == 10 + 25 + 50 + 20  # unknown duration counts as 20 min
     assert (v['channels'], v['topics'], v['sources']) == (2, 2, 4)
-    assert v['max_channel_share'] == 0.5
-    assert v['max_topic_share'] == 0.5
-    assert v['max_source_share'] == 0.5
+    assert v['max_channel_share'] == pytest.approx(0.5)
+    assert v['max_topic_share'] == pytest.approx(0.5)
+    assert v['max_source_share'] == pytest.approx(0.5)
     assert v['durations'] == {'<15': 1, '15-30': 2, '30-60': 1, '60+': 0}
     assert v['by_source'] == {'ytrec': 2, 'rss': 1, 'research': 1, 'ytsubs': 1}
-    assert recommend.variety([])['max_channel_share'] == 0.0
+    assert recommend.variety([])['max_channel_share'] == pytest.approx(0.0)
 
 
 def test_pick_mixes_durations_when_priorities_are_close():
@@ -816,7 +818,9 @@ def test_probe_uses_small_chunks_of_urls_and_ignores_errors(monkeypatch):
     def fake_yt(args, **kw):
         calls.append(args)
         urls = [a for a in args if a.startswith('https://')]
-        return [f'{u.rsplit("=", 1)[1]}\t20260819\t10\t600\tCh\tT' for u in urls[:-1]]  # last id of each call fails
+        return [
+            f'{u.rsplit("=", 1)[1]}\t20260819\t10\t600\tCh\tT\tNA\tNA' for u in urls[:-1]
+        ]  # last id of each call fails
 
     monkeypatch.setattr(recommend, '_yt', fake_yt)
     ids = [f'-id{i:02d}' for i in range(45)]
@@ -844,3 +848,88 @@ def test_seed_topics_merges_vault_notes_and_profile_areas(tmp_path: Path):
         'ai-working-developer',
     ]
     assert recommend.seed_topics(tmp_path, '') == ['ai-bubble']
+
+
+def test_probe_captures_timestamp_as_published_at(monkeypatch):
+    def fake_yt(args, **kw):
+        assert '%(timestamp)s' in args[args.index('--print') + 1]
+        return ['v1\t20260819\t10\t600\tCh\tT\t1787133600\t1787126400', 'v2\t20260819\t10\t600\tCh\tT\tNA\tNA']
+
+    monkeypatch.setattr(recommend, '_yt', fake_yt)
+    meta = recommend.probe(['v1', 'v2'], workers=1)
+    assert meta['v1']['published_at'] == '2026-08-19T10:00:00+00:00'  # timestamp wins over release_timestamp
+    assert meta['v2']['published_at'] is None
+    assert meta['v2']['upload_date'] == '20260819'
+
+
+def test_probe_release_timestamp_fills_in_when_timestamp_is_na(monkeypatch):
+    monkeypatch.setattr(recommend, '_yt', lambda args, **kw: ['v1\t20260819\t10\t600\tCh\tT\tNA\t1787126400'])
+    assert recommend.probe(['v1'], workers=1)['v1']['published_at'] == '2026-08-19T08:00:00+00:00'
+
+
+def test_fmt_row_states_age_from_published_at():
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 8, 20, 12, 0, tzinfo=UTC)
+    row = _cand('a', published_at='2026-08-20T06:30:00+00:00')
+    assert '| 5h ago |' in recommend._fmt_row(row, now)
+    assert '| 2026-08-20T06:30:00+00:00 |' in recommend._fmt_row(row, now)
+    assert '| 1d ago |' in recommend._fmt_row(_cand('b'), now)  # upload_date 20260819 -> midnight UTC
+    assert '| ? |' in recommend._fmt_row(_cand('c', upload_date=None), now)
+
+
+def test_curator_keys_persist_published_at(tmp_path: Path):
+    run_dir = tmp_path / 'r1'
+    d = _item(run_dir, 'a', summary=False)
+    recommend.write_curator(run_dir, _pick('a', 1, published_at='2026-08-19T10:00:00+00:00'))
+    assert json.loads((d / 'curator.json').read_text())['published_at'] == '2026-08-19T10:00:00+00:00'
+
+
+def _aged(vid: str, prio: int, hours_old: float, now) -> dict:
+    from datetime import timedelta
+
+    return _ranked(vid, prio, 1800) | {'published_at': (now - timedelta(hours=hours_old)).isoformat()}
+
+
+def test_pick_fresh_share_floors_recent_items():
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 8, 20, 12, 0, tzinfo=UTC)
+    # four stale items outrank the fresh ones; a 2 h budget fits four 30-min items
+    ranked = [_aged(f's{i}', i, 200, now) for i in range(1, 5)] + [_aged(f'f{i}', 10 + i, 5, now) for i in range(1, 4)]
+    picks = recommend.pick(ranked, hours=2.0, explore=0.0, max_per_channel=None, now=now)
+    chosen = [p['id'] for p in picks if p['summarize']]
+    assert sum(c.startswith('f') for c in chosen) == 2  # 0.5 of 4 slots
+    assert chosen[:2] == ['s1', 's2']  # output order stays priority order
+    assert 'f1' in chosen
+    assert 'f2' in chosen
+    off = recommend.pick(ranked, hours=2.0, explore=0.0, max_per_channel=None, now=now, fresh_share=0.0)
+    assert [p['id'] for p in off if p['summarize']] == ['s1', 's2', 's3', 's4']
+
+
+def test_pick_fresh_share_needs_enough_fresh_candidates():
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 8, 20, 12, 0, tzinfo=UTC)
+    ranked = [_aged(f's{i}', i, 200, now) for i in range(1, 5)] + [_aged('f1', 9, 40, now)]
+    chosen = [
+        p['id'] for p in recommend.pick(ranked, hours=2.0, explore=0.0, max_per_channel=None, now=now) if p['summarize']
+    ]
+    assert chosen == ['s1', 's2', 's3', 'f1']  # only one fresh item exists: it is taken, the rest by priority
+
+
+def test_pick_breaks_priority_ties_by_newest():
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 8, 20, 12, 0, tzinfo=UTC)
+    ranked = [_aged('old', 1, 300, now), _aged('new', 1, 100, now), _aged('mid', 1, 200, now)]
+    chosen = [
+        p['id'] for p in recommend.pick(ranked, hours=0.5, explore=0.0, max_per_channel=None, now=now) if p['summarize']
+    ]
+    assert chosen == ['new']
+
+
+def test_cli_accepts_fresh_share():
+    args = recommend.build_parser().parse_args(['--fresh-share', '0.3'])
+    assert args.fresh_share == pytest.approx(0.3)
+    assert recommend.build_parser().parse_args([]).fresh_share == pytest.approx(0.5)

@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 
 from video_summarizer._run import run
@@ -48,19 +49,30 @@ def _base_args(cookies_from_browser: str) -> list[str]:
     ]
 
 
-PROBE_FMT = '%(id)s\t%(title)s\t%(upload_date)s\t%(channel)s'
+PROBE_FMT = '%(id)s\t%(title)s\t%(upload_date)s\t%(channel)s\t%(timestamp)s'
 
 
-def _probe(url: str, cookies_from_browser: str) -> tuple[str, str, str | None, str | None]:
-    """Return (video_id, title, upload_date, channel) from yt-dlp metadata,
-    without downloading. upload_date is YYYYMMDD; it and channel are None when
-    yt-dlp reports them as NA. Callers may unpack just the first two."""
+def iso_utc(epoch: str | int | float | None) -> str | None:
+    """yt-dlp's `timestamp` (unix seconds, or 'NA') as an ISO-8601 UTC string; None when absent."""
+    if epoch in (None, '', 'NA'):
+        return None
+    try:
+        return datetime.fromtimestamp(int(float(str(epoch))), UTC).isoformat()
+    except ValueError, OverflowError, OSError:
+        return None
+
+
+def _probe(url: str, cookies_from_browser: str) -> tuple[str, str, str | None, str | None, str | None]:
+    """Return (video_id, title, upload_date, channel, published_at) from yt-dlp metadata,
+    without downloading. upload_date is YYYYMMDD, published_at the full ISO-8601 UTC
+    timestamp (yt-dlp `timestamp`); they and channel are None when yt-dlp reports NA.
+    Callers may unpack just the first two."""
     cmd = [*_base_args(cookies_from_browser), '--skip-download', '--print', PROBE_FMT, url]
     parts = run(cmd).stdout.strip().split('\t')
-    parts += [''] * (4 - len(parts))
-    video_id, title, upload_date, channel = parts[:4]
+    parts += [''] * (5 - len(parts))
+    video_id, title, upload_date, channel, timestamp = parts[:5]
     na = lambda v: None if v in ('', 'NA') else v  # noqa: E731
-    return video_id, title or video_id, na(upload_date), na(channel)
+    return video_id, title or video_id, na(upload_date), na(channel), iso_utc(timestamp)
 
 
 def slugify(title: str, limit: int = SLUG_MAX) -> str:
@@ -91,13 +103,21 @@ def download_audio(
     Uses yt-dlp with cookies from the browser, per the yt-dlp
     `--cookies-from-browser` spec (default: brave via the GNOME keyring). Skips
     work if the audio already exists, unless `force` is set. Accepts any URL
-    yt-dlp accepts. Records the title, upload date (YYYYMMDD) and channel in meta.json for the web UI.
+    yt-dlp accepts. Records the title, upload date (YYYYMMDD), channel and
+    full publication timestamp (`published_at`, ISO UTC) in meta.json for the web UI.
     """
     log.info('Resolving %s', url)
-    video_id, title, upload_date, channel = _probe(url, cookies_from_browser)
+    video_id, title, upload_date, channel, published_at = _probe(url, cookies_from_browser)
     run_dir = run_dir_for(out_root, video_id, title)
     run_dir.mkdir(parents=True, exist_ok=True)
-    meta = {'id': video_id, 'title': title, 'url': url, 'upload_date': upload_date, 'channel': channel}
+    meta = {
+        'id': video_id,
+        'title': title,
+        'url': url,
+        'upload_date': upload_date,
+        'channel': channel,
+        'published_at': published_at,
+    }
     (run_dir / META_NAME).write_text(json.dumps(meta, ensure_ascii=False))
     audio = run_dir / AUDIO_NAME
 

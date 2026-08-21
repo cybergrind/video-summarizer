@@ -28,6 +28,14 @@
   body.collapsed aside { margin-left: calc(-1 * var(--side-w)); }
   .side-head { display: flex; align-items: center; gap: .4rem; padding: .7rem .6rem .5rem .8rem; }
   .side-head h1 { font-size: .95rem; font-weight: 600; margin: 0; flex: 1; letter-spacing: .01em; }
+  .kb-links { display: flex; flex-wrap: wrap; gap: .25rem; padding: .2rem .6rem .4rem; }
+  .kb-links a { font-size: .72rem; padding: .15rem .5rem; border: 1px solid var(--line); border-radius: 999px; text-decoration: none; color: var(--fg-2); }
+  .kb-links a:hover, .kb-links a.active { color: var(--accent); border-color: var(--accent); }
+  .md { padding: 1.2rem 1.6rem; max-width: 60rem; line-height: 1.5; }
+  .md h1 { font-size: 1.3rem; } .md h2 { font-size: 1.1rem; margin-top: 1.4rem; } .md h3 { font-size: 1rem; }
+  .md pre { background: var(--bg-side); padding: .6rem .8rem; border-radius: 6px; overflow-x: auto; }
+  .md code { font-size: .85em; } .md table { border-collapse: collapse; } .md td, .md th { border: 1px solid var(--line); padding: .2rem .5rem; }
+  .md .fm { color: var(--fg-3); font-size: .8rem; white-space: pre-wrap; border-left: 2px solid var(--line); padding-left: .6rem; margin-bottom: 1rem; }
   .find { display: flex; gap: .3rem; padding: 0 .6rem .3rem; }
   .find input { flex: 1; min-width: 0; font: inherit; font-size: .8rem; padding: .3rem .5rem; border-radius: 6px;
     border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
@@ -187,12 +195,13 @@ const fmtDate = iso => iso ? new Date(iso).toLocaleString(undefined, { dateStyle
 const fmtYmd = s => s && s.length === 8 ? `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6)}` : (s || '');
 // @age-start
 // Pure (tested by tests/ui/age.test.mjs): human age of a video. `published` is
-// YYYYMMDD (yt-dlp upload_date, may be "NA"/null); `fallbackIso` an ISO date
-// used only when `published` is absent. Returns '' when neither is usable.
-function age(published, fallbackIso, now = new Date()) {
-  let t = null;
-  if (/^\d{8}$/.test(published || '')) t = new Date(+published.slice(0, 4), +published.slice(4, 6) - 1, +published.slice(6));
-  else if (fallbackIso) t = new Date(fallbackIso);
+// the full ISO timestamp (`published_at`) or a YYYYMMDD day (yt-dlp upload_date,
+// may be "NA"/null); `fallback` (ISO or YYYYMMDD) is used only when `published`
+// is absent. Returns '' when neither is usable.
+function age(published, fallback, now = new Date()) {
+  const parse = v => /^\d{8}$/.test(v || '') ? new Date(+v.slice(0, 4), +v.slice(4, 6) - 1, +v.slice(6)) : v ? new Date(v) : null;
+  let t = parse(published);
+  if (!t || isNaN(t)) t = parse(fallback);
   if (!t || isNaN(t)) return '';
   const m = Math.max(0, Math.floor((now - t) / 60000)), h = Math.floor(m / 60), d = Math.floor(h / 24);
   if (m < 1) return 'just now';
@@ -218,7 +227,7 @@ function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.ad
 
 // ---------------------------------------------------------------- sidebar
 function nodeHtml(it, runPath) {
-  const sub = [it.channel, age(it.published, null), it.duration ? fmtDur(it.duration) : null, it.topic].filter(Boolean).join(' · ')
+  const sub = [it.channel, age(it.published_at, it.published), it.duration ? fmtDur(it.duration) : null, it.topic].filter(Boolean).join(' · ')
     || (it.status === 'done' ? fmtDate(it.date) : it.status);
   const active = state.route && state.route.dir === it.path ? ' active' : '';
   return `<a class="node ${it.status}${active}" href="#/${enc(it.path)}" data-path="${esc(it.path)}">
@@ -232,6 +241,22 @@ function renderTree() {
     <button class="sec-head" data-toggle="mine"><span class="chev">▶</span>Mine<span class="n">${mineVis.length}</span></button>
     <div class="sec-body">${mineVis.map(it => nodeHtml(it)).join('') || '<div class="empty">No videos yet — use + to add one.</div>'}</div></div>`;
 
+  // Knowledge base: research notes (what the agents found for each ask/topic) and the vault dirs
+  const kb = state.nav.kb || { present: false, research: [], dirs: [], files: [] };
+  if (kb.present) {
+    const notes = kb.research.filter(n => !state.filter || n.title.toLowerCase().includes(state.filter));
+    h += `<div class="sec${state.open.has('kb') || state.filter ? ' open' : ''}">
+      <button class="sec-head" data-toggle="kb"><span class="chev">▶</span>Knowledge base<span class="n">${kb.research.length}</span></button>
+      <div class="sec-body">
+        <div class="kb-links">${[...kb.dirs.map(d => [d, 'kb/' + d]), ...kb.files.map(f => [f.replace('.md', ''), 'kb/' + f])]
+          .map(([label, path]) => `<a href="#/${enc(path)}"${state.route && state.route.dir.startsWith(path) ? ' class="active"' : ''}>${esc(label)}</a>`).join('')}</div>
+        ${notes.map(n => { const active = state.route && state.route.dir + '/' + state.route.file === n.path ? ' active' : '';
+          const sub = [n.date, n.kind, n.candidates != null ? `${n.candidates} found` + (n.agreed ? `, ${n.agreed} agreed` : '') : null, n.agents].filter(Boolean).join(' · ');
+          return `<a class="node done${active}" href="#/${enc(n.path)}"><span class="dot"></span>
+            <span class="t"><span class="title">${esc(n.title)}</span><span class="sub">${esc(sub)}</span></span></a>`; }).join('')}
+        ${notes.length ? '' : '<div class="empty">No research notes yet.</div>'}
+      </div></div>`;
+  }
   const runsVis = runs.map(r => ({ ...r, vis: r.items.filter(matches) })).filter(r => !state.filter || r.vis.length);
   h += `<div class="sec${state.open.has('runs') || state.filter ? ' open' : ''}">
     <button class="sec-head" data-toggle="runs"><span class="chev">▶</span>Runs<span class="n">${runs.length}</span></button>
@@ -280,7 +305,11 @@ function parseRoute() {
   // longest matching directory prefix wins
   const hit = all.filter(n => raw === n.it.path || raw.startsWith(n.it.path + '/'))
                  .sort((a, b) => b.it.path.length - a.it.path.length)[0];
-  if (!hit) return { dir: raw, file: null, kind: 'dir', it: null, run: null };
+  if (!hit) {
+    const m = raw.match(/^(.*)\/([^/]+\.(md|txt|json|jsonl|html|htm|log))$/i);  // a loose file, e.g. kb/research/<note>.md
+    if (m) return { dir: m[1], file: m[2], kind: 'file', it: null, run: null };
+    return { dir: raw, file: null, kind: 'dir', it: null, run: null };
+  }
   return { ...hit, dir: hit.it.path, file: raw.slice(hit.it.path.length + 1) || null };
 }
 function go(path) { location.hash = '#/' + enc(path); }
@@ -294,6 +323,15 @@ function renderMain() {
     crumbs.innerHTML = ''; actions.innerHTML = ''; tabs.classList.add('hidden'); meta.classList.add('hidden');
     content.innerHTML = '<div class="welcome"><div><h2>Nothing selected</h2>Pick a summary or a run digest on the left.</div></div>';
     document.title = 'video-summarizer'; return;
+  }
+  if (r.kind === 'file') {
+    const parts = r.dir.split('/'), ext = r.file.split('.').pop().toLowerCase();
+    crumbs.innerHTML = parts.map((p, i) => `<span class="c"><a href="#/${enc(parts.slice(0, i + 1).join('/'))}">${esc(p)}</a></span><span class="sep">›</span>`).join('')
+      + `<span class="cur">${esc(r.file)}</span>`;
+    actions.innerHTML = `<a class="ibtn" href="/out/${enc(r.dir)}/${enc(r.file)}" target="_blank" rel="noopener" title="Open raw">↗</a>`;
+    tabs.classList.add('hidden'); meta.classList.add('hidden'); document.title = `${r.file} · video-summarizer`;
+    renderContent(r.dir, r.file, ext === 'md' ? 'md' : ['html', 'htm'].includes(ext) ? 'html' : ['json', 'jsonl'].includes(ext) ? 'json' : 'text');
+    return;
   }
   const it = r.it, tabDefs = r.kind === 'run' ? RUN_TABS : TABS;
   const files = it ? it.files : [];
@@ -335,7 +373,7 @@ function renderMain() {
     meta.classList.remove('hidden');
     meta.innerHTML = [
       it.channel && `<span><b>${esc(it.channel)}</b></span>`,
-      it.published && `<span title="published ${esc(fmtYmd(it.published))}">${esc(age(it.published, null) || fmtYmd(it.published))}</span>`,
+      it.published && `<span title="published ${esc(fmtYmd(it.published))}">${esc(age(it.published_at, it.published) || fmtYmd(it.published))}</span>`,
       it.duration && `<span>${esc(fmtDur(it.duration))}</span>`,
       it.views != null && `<span>${esc(fmtViews(it.views))} views</span>`,
       it.topic && `<span>#${esc(it.topic)}</span>`,
@@ -370,7 +408,36 @@ async function renderContent(dir, file, how) {
   let text = await resp.text();
   if (how === 'json' && file.endsWith('.json')) { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch (e) {} }
   if (job !== currentJob) return;
-  content.innerHTML = `<pre>${esc(text)}</pre>`;
+  content.innerHTML = how === 'md' ? `<div class="md">${markdown(text, dir)}</div>` : `<pre>${esc(text)}</pre>`;
+}
+// Small markdown renderer for vault notes: front matter, headings, lists, tables, code, links, [[wikilinks]].
+function markdown(src, dir) {
+  let fm = '';
+  if (src.startsWith('---\n')) { const end = src.indexOf('\n---', 4); if (end > 0) { fm = src.slice(4, end); src = src.slice(end + 4); } }
+  const inline = t => esc(t)
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, target, label) => `<a href="#/${enc('kb/' + target.replace(/\.md$/, '') + '.md')}">${label || target}</a>`)
+    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    .replace(/(^|[^"'>])(https?:\/\/[^\s<]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+  const out = [], lines = src.split('\n');
+  let i = 0, list = null, para = [];
+  const flushPara = () => { if (para.length) { out.push(`<p>${inline(para.join(' '))}</p>`); para = []; } };
+  const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
+  while (i < lines.length) {
+    const l = lines[i];
+    if (l.startsWith('```')) { flushPara(); closeList(); const buf = []; i++; while (i < lines.length && !lines[i].startsWith('```')) buf.push(lines[i++]); i++; out.push(`<pre>${esc(buf.join('\n'))}</pre>`); continue; }
+    const h = l.match(/^(#{1,4})\s+(.*)/);
+    if (h) { flushPara(); closeList(); out.push(`<h${h[1].length}>${inline(h[2])}</h${h[1].length}>`); i++; continue; }
+    const li = l.match(/^\s*([-*]|\d+\.)\s+(.*)/);
+    if (li) { flushPara(); const tag = /\d/.test(li[1]) ? 'ol' : 'ul'; if (list !== tag) { closeList(); out.push(`<${tag}>`); list = tag; } out.push(`<li>${inline(li[2])}</li>`); i++; continue; }
+    if (l.startsWith('|')) { flushPara(); closeList(); const rows = []; while (i < lines.length && lines[i].startsWith('|')) rows.push(lines[i++]);
+      out.push('<table>' + rows.filter(r => !/^\|[\s:-|]+\|$/.test(r)).map((r, k) => '<tr>' + r.split('|').slice(1, -1).map(c => `<t${k ? 'd' : 'h'}>${inline(c.trim())}</t${k ? 'd' : 'h'}>`).join('') + '</tr>').join('') + '</table>'); continue; }
+    if (!l.trim()) { flushPara(); closeList(); i++; continue; }
+    para.push(l); i++;
+  }
+  flushPara(); closeList();
+  return (fm ? `<div class="fm">${esc(fm)}</div>` : '') + out.join('\n');
 }
 
 // ---------------------------------------------------------------- wiring
