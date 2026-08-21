@@ -65,12 +65,17 @@ video_summarizer/
   claims_prompt.md   # the claims-extraction prompt
   segments.py        # segments.json (sponsor/selfpromo/... ranges): SponsorBlock hash-prefix API + LLM fallback; vsum-segments backfill|show
   segments_prompt.md # the ad-segment prompt over the timestamped transcript
-  jobs.py            # single-flight background jobs curate|research: out/jobs/<kind>.{lock,json,log}, queued follow-up, schedules
+  jobs.py            # single-flight background jobs curate|research|reconcile: out/jobs/<kind>.{lock,json,log}, queued follow-up,
+                     #   `then` chains (research -> reconcile -> curate), schedules (reconcile then curate)
   webapp.py          # vsum-web: FastAPI API, /api/manifest, /api/feedback/events|audio (whisper worker), /api/jobs, --curate-at/--curate-every
   nav.py             # /api/nav tree (Mine / Runs) and safe /api/ls listing
   ui/index.html      # the single-file web UI (vanilla JS, hash-routed)
   feedback.py        # events.jsonl append (flock, dedupe, ISO ts), effective_state fold, audio receipts
-  kb.py              # vsum-kb: out/kb/ vault (videos/ topics/ channels/ asks/ profile.md rules.md research/), context()
+  kb.py              # vsum-kb: out/kb/ vault (videos/ topics/ channels/ asks/ profile.md rules.md research/), context(),
+                     #   folds the reconcile.json overlay (topic aliases, summaries, profile lines) into every rebuild
+  reconcile.py       # vsum-kb reconcile: agent brief -> validated merge_topics/close_asks/topic_notes/profile ->
+                     #   kb/reconcile.json + ask_done events + append-only kb/reconcile.md changelog (best effort, exit 0)
+  reconcile_prompts/ # brief.md (the reconcile agent's brief + output contract)
   sources.py         # Candidate + feed Sources (RSS, trusted, related, adapters) and the stage-1 prefilter / rules.md
   research.py        # vsum-research: questions from the vault, runners claude/pi/codex, research notes
   evaluate.py        # vsum-eval: Spearman / top-N / per-source precision, proposed rules, out/eval/<date>.html
@@ -81,7 +86,7 @@ video_summarizer/
 android/             # Kotlin/Compose listen-queue app (see android/README.md)
 guides/              # never committed: discovery-design.html, listen-queue-plan.html, playbook, reviews, handoff.md
 tests/               # pytest (test_claims, test_download, test_evaluate, test_feedback, test_jobs, test_kb, test_recommend,
-                     #   test_research, test_segments, test_sources, test_summarize, test_webapp);
+                     #   test_reconcile, test_research, test_segments, test_sources, test_summarize, test_webapp);
                      #   tests/ui/*.test.mjs run with `node --test tests/ui/*.test.mjs`
 ```
 
