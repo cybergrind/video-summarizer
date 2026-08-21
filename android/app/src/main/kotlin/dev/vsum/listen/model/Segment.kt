@@ -11,7 +11,7 @@ data class Segment(
     @SerialName("end_s") val endS: Double,
     /** sponsor | selfpromo | interaction | intro | outro | preview | filler */
     val category: String,
-    /** sponsorblock | llm */
+    /** sponsorblock | llm | user (an `ad_mark` from the phone); free text, never validated here */
     val source: String = "llm",
     val confidence: Double = 1.0,
     val label: String? = null,

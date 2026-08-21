@@ -14,6 +14,8 @@ Per-type fields (guides/discovery-design.html §7):
   ask_reopen  ask (id of the ask event); "video" optional — reopens it
   dispute     verdict (str), optional text — reverses finished/skip retirement for that video
   tag         tag in TAGS
+  ad_mark     pos_s (number >= 0): "this was an ad" pressed on the phone at pos_s; optional start_s/end_s
+              (numbers >= 0) give the exact span, else segments.user_segments assumes [pos_s-60, pos_s]
 Optional fields may be sent as null (the Android client serializes absent optionals as null).
 
 All derived state (manifest retirement, stage-1 exposure, evaluation, the vault) comes from one
@@ -55,6 +57,7 @@ EVENT_TYPES = {
     'ask_reopen',
     'dispute',
     'tag',
+    'ad_mark',
 }
 TAGS = {'clickbait', 'too-basic', 'already-knew', 'great-author', 'more-like-this'}
 REQUIRED = ('id', 'ts', 'device', 'type')
@@ -133,6 +136,12 @@ def validate_event(event: object) -> str | None:
             return 'dispute text must be a string'
     if kind == 'tag' and event.get('tag') not in TAGS:
         return f'tag must be one of {", ".join(sorted(TAGS))}'
+    if kind == 'ad_mark':
+        if not _is_num(event.get('pos_s')) or event['pos_s'] < 0:
+            return 'ad_mark needs numeric pos_s >= 0'
+        for key in ('start_s', 'end_s'):
+            if event.get(key) is not None and (not _is_num(event[key]) or event[key] < 0):
+                return 'ad_mark start_s/end_s must be numbers >= 0'
     return None
 
 
@@ -288,7 +297,9 @@ def effective_state(events: list[dict]) -> dict[str, State]:
         elif kind in ('note', 'audio_note'):
             if isinstance(e.get('text'), str) and e['text'].strip():
                 pos = e.get('position_s')
-                st.notes.append({'text': e['text'], 'position_s': pos if _is_num(pos) else None, 'kind': kind})
+                st.notes.append(
+                    {'text': e['text'], 'position_s': pos if _is_num(pos) else None, 'kind': kind, 'ts': e['ts']}
+                )
         elif kind == 'tag':
             if isinstance(e.get('tag'), str) and e['tag'] not in st.tags:
                 st.tags.append(e['tag'])

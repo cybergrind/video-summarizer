@@ -5,6 +5,9 @@ import dev.vsum.listen.model.Segment
 /** Categories skipped out of the box; the rest (intro/outro/preview/filler) are opt-in. */
 val DEFAULT_SKIP_CATEGORIES = setOf("sponsor", "selfpromo", "interaction")
 
+/** "Mark ad" without an explicit span covers this much before the mark (mirrors segments.USER_MARK_BACK_S). */
+const val USER_MARK_BACK_S = 60.0
+
 /** Seeks within this window after an auto-skip are the user's (e.g. seeking back into / past the ad): no re-skip. */
 const val SKIP_GRACE_MS = 2_000L
 

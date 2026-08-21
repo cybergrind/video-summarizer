@@ -352,3 +352,16 @@ def test_load_events_skips_corrupt_lines_and_logs(tmp_path: Path, caplog: pytest
 )
 def test_validate_rejects_non_finite_numbers(bad: dict):
     assert validate_event(bad) is not None
+
+
+def test_ad_mark_event_validation():
+    from video_summarizer.feedback import validate_event
+
+    base = {'id': 'm1', 'ts': '2026-08-21T10:00:00Z', 'video': 'v', 'device': 'pixel', 'type': 'ad_mark'}
+    assert validate_event({**base, 'pos_s': 559}) is None
+    assert validate_event({**base, 'pos_s': 559.0, 'start_s': 500, 'end_s': 559}) is None
+    assert validate_event({**base, 'pos_s': 559.0, 'start_s': None, 'end_s': None}) is None
+    assert validate_event(base) == 'ad_mark needs numeric pos_s >= 0'
+    assert validate_event({**base, 'pos_s': -1}) == 'ad_mark needs numeric pos_s >= 0'
+    assert validate_event({**base, 'pos_s': 10, 'start_s': 'x'}) == 'ad_mark start_s/end_s must be numbers >= 0'
+    assert validate_event({**base, 'video': None, 'pos_s': 10}) == "missing or invalid 'video'"

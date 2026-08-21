@@ -20,8 +20,11 @@ import dev.vsum.listen.logic.applyDispute
 import dev.vsum.listen.logic.applySkip
 import dev.vsum.listen.logic.applyTag
 import dev.vsum.listen.logic.MicAction
-import dev.vsum.listen.logic.PlayDecision
-import dev.vsum.listen.logic.playDecision
+import dev.vsum.listen.logic.PlayerAction
+import dev.vsum.listen.logic.PlayerState
+import dev.vsum.listen.logic.followTransition
+import dev.vsum.listen.logic.playAction
+import dev.vsum.listen.logic.playerAction
 import dev.vsum.listen.logic.MicState
 import dev.vsum.listen.logic.QueueSort
 import dev.vsum.listen.logic.micState
@@ -30,12 +33,16 @@ import dev.vsum.listen.logic.RatingDebouncer
 import dev.vsum.listen.logic.RecordingPlaybackPolicy
 import androidx.media3.common.Player
 import dev.vsum.listen.logic.awaitingTranscript
+import dev.vsum.listen.logic.capBytes
 import dev.vsum.listen.logic.playlistFor
 import dev.vsum.listen.logic.queueOrder
 import dev.vsum.listen.logic.resumeCandidate
 import dev.vsum.listen.logic.upcoming
 import dev.vsum.listen.model.Segment
+import dev.vsum.listen.model.segmentsFrom
 import dev.vsum.listen.model.segmentsJson
+import dev.vsum.listen.logic.USER_MARK_BACK_S
+import dev.vsum.listen.logic.formatClock
 import dev.vsum.listen.model.AudioUpload
 import dev.vsum.listen.model.UploadKind
 import dev.vsum.listen.model.Event
@@ -190,6 +197,14 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
                 pendingPlayId?.let { id -> list.firstOrNull { it.id == id }?.takeIf { controller != null }?.let { pendingPlayId = null; play(it) } }
             }
         }
+        // auto-advance / notification Next: a card that shows the item that moved on follows it; other cards stay put
+        viewModelScope.launch {
+            var previous: String? = nowPlaying.id.value
+            nowPlaying.id.collect { current ->
+                screen = followTransition(screen, previous, current)
+                previous = current
+            }
+        }
     }
 
     fun setSort(s: QueueSort) {
@@ -240,7 +255,7 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
         syncing = true
         viewModelScope.launch {
             val client = OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build()
-            val syncer = Syncer(ServerApi(client, settings.baseUrl), store, File(getApplication<Application>().filesDir, "vsum"), settings.device)
+            val syncer = Syncer(ServerApi(client, settings.baseUrl), store, File(getApplication<Application>().filesDir, "vsum"), settings.device, capBytes(settings.storageCapGb))
             val result: SyncResult = try {
                 syncer.sync { syncStep = it }
             } catch (e: Exception) {
@@ -259,44 +274,65 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Queue row tap: open the card only; playback starts from the card's Play button (never from a row tap). */
+    fun open(item: Item) {
+        screen = Screen.Player(item.id)
+        Log.i(TAG, "open ${item.id}: card only")
+    }
+
     /** Play all / Continue: the last played unfinished item, else the first unfinished one, with everything after it. */
     fun playAll() {
         val start = resumeItem() ?: run { toast = "Nothing to play: sync first or un-skip something"; return }
         play(start)
     }
 
+    /** Snapshot of the controller for the decision functions in logic/Playback.kt. */
+    private fun playerState(): PlayerState? = controller?.let { PlayerState(it.currentMediaItem?.mediaId, it.playWhenReady, it.currentPosition / 1000.0) }
+
+    private fun savedPosition(item: Item): Double = if (item.finished) 0.0 else item.positionS
+
     /**
-     * Queue row / Continue card / `--es play` / Play button: what happens depends on [playDecision] — an item that is
-     * already playing is only navigated to (never restarted, bug report: "it rewinds a few seconds"), the paused current
-     * item resumes in place, anything else rebuilds the playlist (queue order, not skipped, unfinished) and seeks to
-     * the saved position.
+     * Continue card / now-playing bar title / `--es play` (not the queue row, see [open]): [playAction] — the item that
+     * already plays is only navigated to (never restarted, bug report: "it rewinds a few seconds"), the paused current
+     * item resumes in place, anything else rebuilds the playlist and seeks to the saved position.
      */
     fun play(start: Item) {
+        if (controller == null) return
+        perform(start, playAction(start.id, playerState(), savedPosition(start)))
+    }
+
+    /** The card's Play/Pause button for the item *the card shows*: [playerAction] — pause it if it plays, else start/resume it. */
+    fun toggleForItem(item: Item) {
+        if (controller == null) return
+        perform(item, playerAction(item.id, playerState(), savedPosition(item)))
+    }
+
+    /** Now-playing bar button: toggles whatever the controller holds (same as the notification button). */
+    fun toggleNowPlaying() {
         val c = controller ?: return
-        val saved = if (start.finished) 0.0 else start.positionS
-        when (val d = playDecision(c.currentMediaItem?.mediaId, c.playWhenReady, c.currentPosition / 1000.0, start.id, saved)) {
-            PlayDecision.NavigateOnly -> Log.i(TAG, "play ${start.id}: already playing, navigate only")
-            is PlayDecision.Resume -> {
-                d.seekToS?.let { c.seekTo((it * 1000).toLong()) }
+        if (c.playWhenReady) { c.pause(); Log.i(TAG, "toggle: pause") } else { c.play(); Log.i(TAG, "toggle: play") }
+    }
+
+    private fun perform(item: Item, action: PlayerAction) {
+        val c = controller ?: return
+        when (action) {
+            PlayerAction.NavigateOnly -> Log.i(TAG, "play ${item.id}: already playing, navigate only")
+            PlayerAction.Pause -> { c.pause(); Log.i(TAG, "play ${item.id}: paused") }
+            is PlayerAction.Resume -> {
+                action.seekToS?.let { c.seekTo((it * 1000).toLong()) }
                 c.play()
-                Log.i(TAG, "play ${start.id}: resumed" + (d.seekToS?.let { " from ${it}s" } ?: " in place"))
+                Log.i(TAG, "play ${item.id}: resumed" + (action.seekToS?.let { " from ${it}s" } ?: " in place"))
             }
-            is PlayDecision.StartAt -> {
-                val playlist = playlistFor(items.value, start.id, sort.value) ?: run { toast = "Not playable (not downloaded or skipped)"; return }
+            is PlayerAction.StartAt -> {
+                val playlist = playlistFor(items.value, item.id, sort.value) ?: run { toast = "Not playable (not downloaded or skipped)"; return }
                 c.setMediaItems(playlist.items.map { it.toMediaItem() }, playlist.startIndex, (playlist.startPositionS * 1000).toLong())
                 c.prepare()
                 c.play()
-                Log.i(TAG, "play ${start.id} from ${playlist.startPositionS}s (${playlist.items.size} in playlist)")
+                Log.i(TAG, "play ${item.id} from ${playlist.startPositionS}s (${playlist.items.size} in playlist)")
             }
         }
-        nowPlaying.set(start.id)
-        screen = Screen.Player(start.id)
-    }
-
-    /** Play/pause toggle shared by the queue's now-playing bar and the player screen (same controller as the notification). */
-    fun togglePlayPause() {
-        val c = controller ?: return
-        if (c.playWhenReady) { c.pause(); Log.i(TAG, "toggle: pause") } else { c.play(); Log.i(TAG, "toggle: play") }
+        nowPlaying.set(c.currentMediaItem?.mediaId ?: item.id)
+        screen = Screen.Player(item.id)
     }
 
     /**
@@ -336,7 +372,7 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
         advancePast(item)
     }
 
-    /** "Skip & don't come back": flag + skip event, then move on if it is playing. */
+    /** "Skip & don't come back": flag + skip event + local audio deleted ([applySkip]), then move on if it is playing. */
     fun skip(item: Item) {
         viewModelScope.launch {
             applySkip(store, item, settings.device, true)
@@ -346,9 +382,10 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
         advancePast(item)
     }
 
-    /** Row toggle on the queue screen; un-skip is local until the next sync prunes the row. */
+    /** Row toggle on the queue screen; skip frees the audio at once, un-skip is local and re-downloads on the next sync. */
     fun setSkipped(item: Item, skipped: Boolean) {
         viewModelScope.launch {
+            if (skipped) advancePast(item)
             applySkip(store, item, settings.device, skipped)
             toast = if (skipped) "Skipped (will not come back)" else "Back in the queue"
             refreshPlaylist()
@@ -408,6 +445,21 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             db.events().add(Events.note(item.id, settings.device, text.trim(), positionS))
             toast = "Note queued"
+        }
+    }
+
+    /**
+     * "Mark ad": queue `ad_mark` at the current position and apply the [USER_MARK_BACK_S]-second span locally at once
+     * (source `user`, so a replay skips it before the next sync brings the server's merged segments).
+     */
+    fun markAd(item: Item) {
+        val pos = positionOf(item)
+        val span = Segment((pos - USER_MARK_BACK_S).coerceAtLeast(0.0), pos, "sponsor", "user", 1.0, "marked on phone")
+        viewModelScope.launch {
+            db.events().add(Events.adMark(item.id, settings.device, pos))
+            db.items().setSegments(item.id, segmentsJson(segmentsFrom(item.segments) + span))
+            Log.i(TAG, "ad marked on ${item.id} at ${"%.1f".format(pos)}s -> ${span.startS}-${span.endS}")
+            toast = "Ad marked (${formatClock(span.startS)}–${formatClock(span.endS)})"
         }
     }
 

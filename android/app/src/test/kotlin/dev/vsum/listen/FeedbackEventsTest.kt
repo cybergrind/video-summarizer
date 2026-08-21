@@ -22,6 +22,15 @@ class FeedbackEventsTest {
     private fun encoded(e: dev.vsum.listen.model.Event) = Json.parseToJsonElement(Events.encode(listOf(e))).jsonArray[0].jsonObject
 
     @Test
+    fun adMarkCarriesPositionAsPosS() {
+        val o = encoded(Events.adMark("v", "d", 559.0))
+        assertEquals("ad_mark", o["type"]!!.jsonPrimitive.content)
+        assertEquals("559.0", o["pos_s"]!!.jsonPrimitive.content)
+        assertEquals("v", o["video"]!!.jsonPrimitive.content)
+        assertFalse(o.containsKey("position_s"))
+    }
+
+    @Test
     fun noteCarriesPositionAsPositionS() {
         val o = encoded(Events.note("v", "d", "hi", positionS = 12.5))
         assertEquals("note", o["type"]!!.jsonPrimitive.content)

@@ -892,7 +892,7 @@ def test_jobs_endpoints_start_report_and_queue(out_root: Path):
     calls: list = []
     client, jobs = _jobs_client(out_root, calls)
     idle = client.get('/api/jobs').json()
-    assert set(idle) == {'curate', 'research'}
+    assert set(idle) == {'curate', 'research', 'reconcile'}
     assert idle['curate']['state'] == 'idle'
     resp = client.post('/api/jobs/curate', json={'hours': 2})
     assert resp.status_code == 202, resp.text
@@ -929,11 +929,16 @@ def test_ask_event_schedules_research_then_curate(out_root: Path):
     client, jobs = _jobs_client(out_root, calls)
     ev = {'id': 'a1', 'ts': '2026-08-21T10:00:00Z', 'video': None, 'device': 'p', 'type': 'ask', 'text': 'new stuff'}
     assert client.post('/api/feedback/events', json=[ev]).status_code == 200
-    _wait_for(lambda: len(calls) == 3)
+    _wait_for(lambda: len(calls) >= 4 and calls[-1] == ('curate', {}))
     jobs.wait(3)
-    # curate immediately (new videos don't wait for research), one-question research, curate again
-    assert sorted(c[0] for c in calls[:2]) == ['curate', 'research']
-    assert calls[-1][0] == 'curate'
+    # fast lane first (one rank batch around the ask text), then the full curate, one-question research,
+    # reconcile, curate again with the research notes in the vault
+    assert calls[0] == ('curate', {'fast': True, 'ask': 'new stuff'})
+    kinds = [c[0] for c in calls]
+    assert 'research' in kinds
+    assert kinds.index('research') < kinds.index('reconcile')
+    assert ('curate', {}) in calls[1:]
+    assert calls[-1] == ('curate', {})
     assert dict(calls)['research'] == {'questions': 1}
     # non-ask events do not trigger anything
     calls.clear()
@@ -955,10 +960,11 @@ def test_audio_ask_schedules_research_once_transcribed(out_root: Path):
         files={'audio': ('ask.m4a', b'\x00\x00\x00\x1cftypM4A ', 'audio/mp4')},
     )
     assert resp.status_code == 202
-    _wait_for(lambda: len(calls) == 3)
+    _wait_for(lambda: len(calls) >= 4 and calls[-1] == ('curate', {}))
     jobs.wait(3)
-    assert [c[0] for c in calls].count('curate') == 2
-    assert 'research' in [c[0] for c in calls]
+    assert calls[0] == ('curate', {'fast': True, 'ask': 'find talks about io_uring'})
+    assert [c[0] for c in calls].count('curate') >= 2
+    assert [c[0] for c in calls][-2:] == ['reconcile', 'curate']
 
 
 def test_research_job_resolves_ask_with_ask_done(out_root: Path, monkeypatch):
@@ -1188,3 +1194,71 @@ def test_nav_lists_research_notes_newest_first(tmp_path):
         'agents': 'claude, codex',
         'mtime': 0,
     }
+
+
+# --- user-marked ads / ask idempotency / fast lane --------------------------------------------
+def test_manifest_merges_user_ad_marks_and_clamps_duration(out_root: Path):
+    run_dir = _make_agent_item(out_root, '2026-08-20-d529', 'n32mhb2aUsE-slug')
+    (run_dir / 'transcript.json').write_text(json.dumps([{'start': 0, 'end': 753.1, 'text': 'x'}]))
+    (run_dir / 'curator.json').write_text(json.dumps({'duration': 727}))
+    (run_dir / 'segments.json').write_text(
+        json.dumps(
+            {
+                'segments': [
+                    {'start_s': 707.106, 'end_s': 727.0, 'category': 'outro', 'source': 'sponsorblock', 'confidence': 1}
+                ]
+            }
+        )
+    )
+    client = TestClient(create_app(out_root, on_events=lambda: None))
+    mark = {
+        'id': 'm1',
+        'ts': '2026-08-21T10:00:00Z',
+        'video': 'n32mhb2aUsE',
+        'device': 'pixel',
+        'type': 'ad_mark',
+        'pos_s': 559,
+    }
+    assert client.post('/api/feedback/events', json=[mark]).status_code == 200
+    bad = {**mark, 'id': 'm2', 'pos_s': 'x'}
+    assert client.post('/api/feedback/events', json=[bad]).status_code == 422
+    [item] = client.get('/api/manifest').json()
+    assert item['duration'] == 727
+    assert [(s['start_s'], s['end_s'], s['source'], s['category']) for s in item['segments']] == [
+        (499.0, 559.0, 'user', 'sponsor'),
+        (707.106, 727.0, 'sponsorblock', 'outro'),
+    ]
+
+
+def test_duplicate_ask_within_24h_is_closed_not_researched(out_root: Path):
+    calls: list = []
+    client, jobs = _jobs_client(out_root, calls)
+    first = {
+        'id': 'a1',
+        'ts': '2026-08-21T10:00:00Z',
+        'video': None,
+        'device': 'p',
+        'type': 'ask',
+        'text': 'Rust io_uring',
+    }
+    assert client.post('/api/feedback/events', json=[first]).status_code == 200
+    _wait_for(lambda: len(calls) >= 4)
+    jobs.wait(3)
+    n = len(calls)
+    dup = {**first, 'id': 'a2', 'ts': '2026-08-21T11:00:00Z', 'text': '  rust   IO_URING '}
+    assert client.post('/api/feedback/events', json=[dup]).status_code == 200
+    import time
+
+    time.sleep(0.1)
+    jobs.wait(3)
+    assert len(calls) == n  # no second fast lane / research
+    from video_summarizer.feedback import load_events
+
+    done = [e for e in load_events(out_root) if e['type'] == 'ask_done']
+    assert [(e['ask'], e['note']) for e in done] == [('a2', 'duplicate-of:a1')]
+    # the same text a day later is a fresh ask again
+    later = {**first, 'id': 'a3', 'ts': '2026-08-22T11:00:01Z'}
+    assert client.post('/api/feedback/events', json=[later]).status_code == 200
+    _wait_for(lambda: len(calls) > n)
+    jobs.wait(3)
+    assert calls[n] == ('curate', {'fast': True, 'ask': 'Rust io_uring'})

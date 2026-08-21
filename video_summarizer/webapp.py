@@ -5,9 +5,10 @@ import logging
 import math
 import re
 import shutil
+import threading
 import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
 
@@ -24,6 +25,7 @@ from video_summarizer.feedback import (
     latest_positions,
     load_events,
     notes_by_video,
+    parse_ts,
     rebuild_kb,
     release_audio_note,
     reserve_audio_note,
@@ -33,7 +35,7 @@ from video_summarizer.feedback import (
 from video_summarizer.jobs import JOB_KINDS, Jobs, schedule
 from video_summarizer.nav import build_nav, list_dir, published_at
 from video_summarizer.pipeline import process
-from video_summarizer.segments import load_segments
+from video_summarizer.segments import duration_of, load_segments, normalize, user_segments
 from video_summarizer.summarize import looks_like_html
 from video_summarizer.transcribe import transcribe
 
@@ -74,6 +76,7 @@ FILLER_RE = re.compile(
     re.IGNORECASE,
 )
 ASK_DELAY_S = 30.0  # debounce between an accepted ask and the research job it triggers
+ASK_DUP_WINDOW = timedelta(hours=24)  # a repeated ask text inside this window is closed as a duplicate
 
 # Transcriber for audio notes: audio path -> (text, language code).
 Transcriber = Callable[[Path], tuple[str, str]]
@@ -162,24 +165,16 @@ def _read_json(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _duration(run_dir: Path) -> float | None:
-    """Seconds from the last transcript segment (cheap; no ffprobe)."""
-    try:
-        segments = json.loads((run_dir / TRANSCRIPT_NAME).read_text())
-        return float(segments[-1]['end'])
-    except json.JSONDecodeError, OSError, KeyError, IndexError, TypeError, ValueError:
-        return None
-
-
 def _str_list(raw: object) -> list[str]:
     return [t for t in raw if isinstance(t, str)] if isinstance(raw, list) else []
 
 
-def _manifest_item(out_root: Path, run_dir: Path) -> dict | None:
+def _manifest_item(out_root: Path, run_dir: Path, events: list[dict] | None = None) -> dict | None:
     """One playable agent item (meta.json + audio.mp3), or None. The summary is
     optional: `summarized` is False until a valid summary.html exists (a stale
     invalid one counts as not summarized). `priority` is the effective priority
-    (assessed if present, else the ranker's); `ranker_priority` is the original."""
+    (assessed if present, else the ranker's); `ranker_priority` is the original.
+    `segments` = segments.json plus the listener's own `ad_mark` spans (source `user`)."""
     summary, meta, audio = run_dir / SUMMARY_HTML, run_dir / META_NAME, run_dir / AUDIO_NAME
     if not (meta.is_file() and audio.is_file()):
         return None
@@ -190,8 +185,10 @@ def _manifest_item(out_root: Path, run_dir: Path) -> dict | None:
     ranker_priority = curator.get('priority')
     reason_tag = curator.get('reason_tag')
     path = run_dir.relative_to(out_root).as_posix()
+    video_id = info.get('id') or run_dir.name.split('-')[0]
+    duration = duration_of(run_dir)
     return {
-        'id': info.get('id') or run_dir.name.split('-')[0],
+        'id': video_id,
         'path': path,
         'run': run_dir.parent.name,
         'topic': curator.get('topic'),
@@ -214,12 +211,12 @@ def _manifest_item(out_root: Path, run_dir: Path) -> dict | None:
         'views': curator.get('view_count'),
         'published': curator.get('upload_date') or info.get('upload_date'),
         'published_at': published_at(curator, info),
-        'duration': _duration(run_dir) or curator.get('duration'),
+        'duration': duration,
         'bytes': audio.stat().st_size,
         'audio_url': f'/out/{path}/{AUDIO_NAME}',
         'transcript_url': f'/out/{path}/{TRANSCRIPT_NAME}',
         'summary_url': f'/out/{path}/{SUMMARY_HTML}',
-        'segments': load_segments(run_dir),
+        'segments': normalize([*load_segments(run_dir), *user_segments(out_root, video_id, events)], duration),
         'position_s': 0,
         'notes': [],
     }
@@ -238,7 +235,7 @@ def list_manifest(out_root: Path) -> list[dict]:
     items = []
     for run in sorted((d for d in agents.iterdir() if d.is_dir()), key=lambda d: d.name, reverse=True):
         for run_dir in sorted(d for d in run.iterdir() if d.is_dir()):
-            item = _manifest_item(out_root, run_dir)
+            item = _manifest_item(out_root, run_dir, events)
             if item is None or item['id'] in retired:
                 continue
             item['position_s'] = positions.get(item['id'], 0)
@@ -317,6 +314,29 @@ def whisper_transcriber(model: str = 'large-v3-turbo', device: str = 'cuda') -> 
     return run
 
 
+def ask_key(text: str) -> str:
+    """Normalized ask text for duplicate detection: casefolded, whitespace collapsed."""
+    return ' '.join(text.split()).casefold()
+
+
+def duplicate_of(ask: dict, events: list[dict], window: timedelta = ASK_DUP_WINDOW) -> str | None:
+    """Id of an earlier ask with the same normalized text (and the same `video` binding, if any)
+    within `window` of this one, else None."""
+    key = ask_key(ask.get('text') or '')
+    ts = parse_ts(ask.get('ts'))
+    if not key or ts is None:
+        return None
+    for e in events:
+        if e.get('type') != 'ask' or e.get('id') == ask.get('id') or ask_key(e.get('text') or '') != key:
+            continue
+        if (e.get('video') or None) != (ask.get('video') or None):
+            continue
+        other = parse_ts(e.get('ts'))
+        if other is not None and other <= ts and ts - other <= window:
+            return str(e['id'])
+    return None
+
+
 def _audio_note_ext(upload: UploadFile) -> str | None:
     ext = Path(upload.filename or '').suffix.lstrip('.').lower()
     if ext in AUDIO_NOTE_EXTS:
@@ -345,19 +365,56 @@ def create_app(
     if jobs.on_done is None:
         jobs.on_done = lambda kind, ok: events_changed()  # research appends ask_done: refresh the vault
 
-    # An ask must not wait for research: curate right away from what we already know (new
-    # videos within one curate), research the ask in parallel, then curate once more with the
+    # An ask must not wait for research: a fast curate (one rank batch around the ask text, no
+    # summaries) lands new videos within minutes, then the full curate, research the ask in
+    # parallel, reconcile the vault (close the ask, link the note), then curate once more with the
     # research notes in the vault. A second curate while one runs is queued, not lost.
+    pending_asks: list[str] = []  # ask texts accepted since the last on_ask (coalesced into one fast lane)
+    pending_lock = threading.Lock()
+
     def on_ask() -> None:
+        with pending_lock:
+            texts, pending_asks[:] = list(pending_asks), []
+        jobs.submit('curate', {'fast': True, 'ask': '; '.join(texts)})
         jobs.submit('curate', {})
-        jobs.submit('research', {'questions': 1}, then=('curate', {}))
+        jobs.submit('research', {'questions': 1}, then=[('reconcile', {}), ('curate', {})])
 
     ask_received = debounced(on_ask, delay=ask_delay)
     processing: set[str] = set()  # URLs currently being worked on (for live status)
 
     def after_events(events: list[dict]) -> None:
+        """Vault refresh; a new ask starts the fast lane + research unless the same text was asked
+        in the last ASK_DUP_WINDOW (then it is closed at once as `duplicate-of:<id>`)."""
         events_changed()
-        if any(e.get('type') == 'ask' and e.get('text') for e in events):
+        asks = [e for e in events if e.get('type') == 'ask' and e.get('text')]
+        if not asks:
+            return
+        known = load_events(out_root)
+        fresh = []
+        for ask in asks:
+            dup = duplicate_of(ask, known)
+            if dup is None:
+                fresh.append(ask)
+                continue
+            log.info('ask %s duplicates %s; closing it', ask['id'], dup)
+            append_events(
+                out_root,
+                [
+                    {
+                        'id': str(uuid.uuid4()),
+                        'ts': datetime.now(UTC).isoformat(timespec='seconds'),
+                        'video': None,
+                        'device': 'server',
+                        'type': 'ask_done',
+                        'ask': ask['id'],
+                        'note': f'duplicate-of:{dup}',
+                    }
+                ],
+            )
+            events_changed()
+        if fresh:
+            with pending_lock:
+                pending_asks.extend(str(a['text']).strip() for a in fresh)
             ask_received()
 
     def transcribe_audio_note(event: dict, audio: Path) -> None:

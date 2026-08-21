@@ -52,6 +52,8 @@ object Events {
     fun finished(video: String, device: String, ts: String = nowIso()) = make(video, device, "finished", ts)
     fun skip(video: String, device: String, ts: String = nowIso()) = make(video, device, "skip", ts)
     fun rating(video: String, device: String, value: Int, ts: String = nowIso()) = make(video, device, "rating", ts, value = value)
+    /** "Mark ad" on the player: the server turns it into a user segment [posS-60, posS] (feedback.py `ad_mark`). */
+    fun adMark(video: String, device: String, posS: Double, ts: String = nowIso()) = make(video, device, "ad_mark", ts, posS = posS.coerceAtLeast(0.0))
     /** [positionS] = playback position when the note was taken from the player; null from the queue. */
     fun note(video: String, device: String, text: String, positionS: Double? = null, ts: String = nowIso()) =
         make(video, device, "note", ts, text = text, positionS = positionS?.coerceAtLeast(0.0))

@@ -21,6 +21,7 @@ import urllib.request
 from pathlib import Path
 
 from video_summarizer._run import run
+from video_summarizer.feedback import load_events
 from video_summarizer.summarize import DEFAULT_AGENT_CMD
 
 
@@ -36,6 +37,10 @@ PROMPT_PATH = Path(__file__).parent / 'segments_prompt.md'
 SPONSORBLOCK_API = 'https://sponsor.ajay.app/api/skipSegments'
 SPONSORBLOCK_TIMEOUT = 5.0
 CATEGORIES = ('sponsor', 'selfpromo', 'interaction', 'intro', 'outro', 'preview', 'filler')
+SOURCES = ('sponsorblock', 'llm', 'user')
+USER_MARK_BACK_S = 60.0  # an `ad_mark` without start_s covers this much before the mark
+USER_LABEL = 'marked on phone'
+DURATION_SLACK_S = 5.0  # transcript end may overrun the real duration by this much (whisper padding)
 AD_CATEGORIES = frozenset({'sponsor', 'selfpromo'})
 LLM_CATEGORIES = frozenset({'sponsor', 'selfpromo', 'interaction'})
 MIN_SEGMENT_S = 3.0
@@ -65,16 +70,21 @@ def video_id_of(run_dir: Path) -> str | None:
 
 
 def duration_of(run_dir: Path) -> float | None:
-    """Seconds from transcript.json (last segment end), else curator.json."""
+    """Seconds from transcript.json (last segment end), else curator.json. A transcript that overruns
+    the curator's duration by more than DURATION_SLACK_S (whisper padding past the real end) is
+    clamped to it."""
+    curator = _read_json(run_dir / CURATOR_JSON)
+    dur = curator.get('duration') if isinstance(curator, dict) else None
+    known = float(dur) if isinstance(dur, int | float) and dur > 0 else None
     segs = _read_json(run_dir / TRANSCRIPT_JSON)
     if isinstance(segs, list) and segs:
         try:
-            return float(segs[-1]['end'])
+            end = float(segs[-1]['end'])
         except KeyError, TypeError, ValueError:
             pass
-    curator = _read_json(run_dir / CURATOR_JSON)
-    dur = curator.get('duration') if isinstance(curator, dict) else None
-    return float(dur) if isinstance(dur, int | float) and dur > 0 else None
+        else:
+            return known if known is not None and end > known + DURATION_SLACK_S else end
+    return known
 
 
 def _num(value: object) -> float | None:
@@ -100,7 +110,7 @@ def normalize(segments: list[dict], duration: float | None) -> list[dict]:
                 'start_s': round(start, 3),
                 'end_s': round(end, 3),
                 'category': seg['category'],
-                'source': seg.get('source') if seg.get('source') in ('sponsorblock', 'llm') else 'llm',
+                'source': seg.get('source') if seg.get('source') in SOURCES else 'llm',
                 'confidence': round(min(1.0, max(0.0, conf if conf is not None else 0.5)), 3),
                 'label': label.strip() if isinstance(label, str) and label.strip() else None,
             }
@@ -116,6 +126,32 @@ def normalize(segments: list[dict], duration: float | None) -> list[dict]:
         else:
             merged.append(seg)
     return merged
+
+
+# ----------------------------------------------------------------------------- user marks
+
+
+def user_segments(out_root: Path, video_id: str, events: list[dict] | None = None) -> list[dict]:
+    """Segments from the listener's `ad_mark` events for one video (source `user`, category
+    sponsor, confidence 1): [start_s, end_s] when given, else the USER_MARK_BACK_S before the mark.
+    Normalized (clamped at 0, overlaps merged); the caller merges them with segments.json."""
+    rows = []
+    for e in events if events is not None else load_events(out_root):
+        if e.get('type') != 'ad_mark' or e.get('video') != video_id or _num(e.get('pos_s')) is None:
+            continue
+        pos = float(e['pos_s'])
+        start, end = _num(e.get('start_s')), _num(e.get('end_s'))
+        rows.append(
+            {
+                'start_s': start if start is not None else pos - USER_MARK_BACK_S,
+                'end_s': end if end is not None else pos,
+                'category': 'sponsor',
+                'source': 'user',
+                'confidence': 1.0,
+                'label': USER_LABEL,
+            }
+        )
+    return normalize(rows, None)
 
 
 # ----------------------------------------------------------------------------- SponsorBlock

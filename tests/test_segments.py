@@ -352,3 +352,51 @@ def test_load_segments_and_manifest_field(tmp_path: Path):
     assert items['abc123']['segments'] == load_segments(d)
     assert items['abc123']['segments'][0]['start_s'] == pytest.approx(10.0)
     assert items['noseg']['segments'] == []
+
+
+# --- user-marked ads (ad_mark events) ----------------------------------------------------------
+
+
+def _ad_mark(out_root: Path, **kw) -> None:
+    path = out_root / 'feedback' / 'events.jsonl'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ev = {'id': kw.pop('id', 'm1'), 'ts': '2026-08-21T10:00:00Z', 'video': VID, 'device': 'pixel', 'type': 'ad_mark'}
+    ev.update(kw)
+    with path.open('a') as fh:
+        fh.write(json.dumps(ev) + '\n')
+
+
+def test_user_segments_span_ends_at_mark_and_defaults_to_60s(tmp_path: Path):
+    _ad_mark(tmp_path, pos_s=559.0)
+    segs = segments.user_segments(tmp_path, VID)
+    assert segs == [
+        {
+            'start_s': 499.0,
+            'end_s': 559.0,
+            'category': 'sponsor',
+            'source': 'user',
+            'confidence': 1.0,
+            'label': 'marked on phone',
+        }
+    ]
+    assert segments.user_segments(tmp_path, 'other') == []
+
+
+def test_user_segments_honour_explicit_span_and_merge_with_normalize(tmp_path: Path):
+    _ad_mark(tmp_path, id='m1', pos_s=559.0, start_s=520.0, end_s=570.0)
+    _ad_mark(tmp_path, id='m2', pos_s=30.0)  # clamps at 0
+    segs = segments.user_segments(tmp_path, VID)
+    assert [(s['start_s'], s['end_s']) for s in segs] == [(0.0, 30.0), (520.0, 570.0)]
+    merged = normalize(
+        [*segs, {'start_s': 560.0, 'end_s': 600.0, 'category': 'outro', 'source': 'sponsorblock'}], 600.0
+    )
+    assert [(s['start_s'], s['end_s'], s['source']) for s in merged] == [(0.0, 30.0, 'user'), (520.0, 600.0, 'user')]
+
+
+def test_duration_of_clamps_transcript_overrun_to_curator(tmp_path: Path):
+    d = _run_dir(tmp_path)
+    (d / 'transcript.json').write_text(json.dumps([{'start': 0, 'end': 753.1, 'text': 'x'}]))
+    (d / 'curator.json').write_text(json.dumps({'duration': 727}))
+    assert segments.duration_of(d) == pytest.approx(727.0)
+    (d / 'curator.json').write_text(json.dumps({'duration': 750}))  # within 5 s: the transcript wins
+    assert segments.duration_of(d) == pytest.approx(753.1)

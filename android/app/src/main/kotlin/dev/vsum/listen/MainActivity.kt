@@ -63,16 +63,20 @@ class MainActivity : ComponentActivity() {
      * --ez mic true` (same path as the mic button: system dialog or Settings) ` --es voice_test <video id>` (record 1.5 s through
      * VoiceRecorder and queue the upload, to verify the mic end to end without touching the screen) ` --ez voice_ask true` (same,
      * but queued as an audio ask with no video: multipart kind=ask) ` --es fake_segments <id>:10-40` (inject a sponsor segment
-     * locally, to verify auto-skip before the server serves any) ` --es seek 8` (seek the controller, seconds).
+     * locally, to verify auto-skip before the server serves any) ` --es seek 8` (seek the controller, seconds) ` --es open <id>` (the queue row tap:
+     * card only, no playback) ` --es toggle <id>` (that card's Play/Pause button) ` --es mark_ad <id>` (the card's "Mark ad": `ad_mark` at the current position).
      */
     private fun applyIntentExtras(intent: Intent?) {
         intent?.getStringExtra("base_url")?.let { vm.settings.baseUrl = it }
         intent?.getStringExtra("device")?.let { vm.settings.device = it }
         if (intent?.getBooleanExtra("sync", false) == true) vm.sync()
         intent?.getStringExtra("play")?.let { vm.playById(it); intent.removeExtra("play") }  // consumed: activity recreation must not restart playback
+        intent?.getStringExtra("open")?.let { id -> vm.items.value.firstOrNull { it.id == id }?.let(vm::open); intent.removeExtra("open") }  // = queue row tap
+        intent?.getStringExtra("toggle")?.let { id -> vm.items.value.firstOrNull { it.id == id }?.let(vm::toggleForItem); intent.removeExtra("toggle") }  // = card button
         if (intent?.getBooleanExtra("pause", false) == true) vm.controller?.pause()
         intent?.getStringExtra("fake_segments")?.let { vm.fakeSegments(it); intent.removeExtra("fake_segments") }
         intent?.getStringExtra("seek")?.toDoubleOrNull()?.let { vm.seekTo(it); intent.removeExtra("seek") }
+        intent?.getStringExtra("mark_ad")?.let { id -> vm.items.value.firstOrNull { it.id == id }?.let(vm::markAd); intent.removeExtra("mark_ad") }  // = the card's "Mark ad" button
         if (intent?.getBooleanExtra("mic", false) == true) { intent.removeExtra("mic"); vm.micPressed() }
         val voiceAsk = intent?.getBooleanExtra("voice_ask", false) == true
         (intent?.getStringExtra("voice_test") ?: if (voiceAsk) "" else null)?.let { video ->

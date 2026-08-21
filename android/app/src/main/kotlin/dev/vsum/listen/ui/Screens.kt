@@ -53,6 +53,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -79,7 +81,8 @@ import dev.vsum.listen.logic.QueueSort
 import dev.vsum.listen.logic.SortMode
 import dev.vsum.listen.logic.unplayedSeconds
 import dev.vsum.listen.logic.viewsRatio
-import dev.vsum.listen.player.playerItemId
+import dev.vsum.listen.logic.PlayerState
+import dev.vsum.listen.logic.buttonLabel
 import kotlinx.coroutines.delay
 import java.io.File
 
@@ -153,7 +156,7 @@ fun QueueScreen(vm: ListenViewModel) {
                 LazyColumn(state = vm.queueListState, modifier = Modifier.fillMaxSize()) {
                     items(items, key = { it.id }) { item ->
                         QueueRow(
-                            item, items, maxViews, adCaption(segmentsFrom(item.segments), vm.enabledSkipCategories), onClick = { vm.play(item) }, onToggleSkip = { vm.setSkipped(item, !item.skipped) },
+                            item, items, maxViews, adCaption(segmentsFrom(item.segments), vm.enabledSkipCategories), onClick = { vm.open(item) }, onToggleSkip = { vm.setSkipped(item, !item.skipped) },
                             onFeedback = { vm.feedbackFor = item.id }, onDispute = { vm.dispute(item) },
                         )
                     }
@@ -181,7 +184,7 @@ private fun NowPlayingBar(vm: ListenViewModel, items: List<Item>) {
             Text(if (playing) "Now playing" else "Paused", style = MaterialTheme.typography.labelSmall)
             Text(item.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
         }
-        Button(onClick = { vm.togglePlayPause() }, contentPadding = PaddingValues(horizontal = 16.dp)) { Text(if (playing) "Pause" else "Play") }
+        Button(onClick = { vm.toggleNowPlaying() }, contentPadding = PaddingValues(horizontal = 16.dp)) { Text(if (playing) "Pause" else "Play") }
     }
     HorizontalDivider()
 }
@@ -295,23 +298,26 @@ private val SPEEDS = listOf(1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
 @Composable
 fun PlayerScreen(vm: ListenViewModel, openedId: String) {
     val items by vm.items.collectAsStateWithLifecycle()
-    val nowPlaying by vm.nowPlaying.id.collectAsStateWithLifecycle()
-    // everything below derives from the item that is playing (auto-advance, Next, notification), not the opened id
-    val id = playerItemId(nowPlaying, openedId)
-    val item = items.firstOrNull { it.id == id }
+    val nowPlayingId by vm.nowPlaying.id.collectAsStateWithLifecycle()
+    val nowPlaying by vm.nowPlaying.playing.collectAsStateWithLifecycle()
+    // the card always shows the item it was opened with; the ViewModel moves it only when *that* item advances (followTransition)
+    val item = items.firstOrNull { it.id == openedId }
+    val isCurrent = nowPlayingId == openedId
     val controller = vm.controller
     var positionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(0L) }
-    var playing by remember { mutableStateOf(false) }
     var speed by remember { mutableFloatStateOf(1.0f) }
     var confirmSkip by remember { mutableStateOf(false) }
-    LaunchedEffect(controller) {
+    LaunchedEffect(controller, isCurrent, item?.positionS) {
         while (true) {
-            controller?.let {
+            if (isCurrent) controller?.let {
                 positionMs = it.currentPosition
                 durationMs = it.duration.coerceAtLeast(0)
-                playing = it.isPlaying
                 speed = it.playbackParameters.speed
+            } else {
+                // another item (or nothing) is loaded: show where this one will start
+                positionMs = ((item?.positionS ?: 0.0) * 1000).toLong()
+                durationMs = 0L
             }
             delay(500)
         }
@@ -344,7 +350,6 @@ fun PlayerScreen(vm: ListenViewModel, openedId: String) {
                     .joinToString("  ·  "),
                 style = MaterialTheme.typography.bodySmall,
             )
-            VerdictBlock(item, items)
             val total = if (durationMs > 0) durationMs else ((item.duration ?: 0.0) * 1000).toLong()
             Slider(
                 value = if (total > 0) (positionMs.toFloat() / total).coerceIn(0f, 1f) else 0f,
@@ -358,10 +363,9 @@ fun PlayerScreen(vm: ListenViewModel, openedId: String) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
                 OutlinedButton(onClick = { vm.previous() }) { Text("⏮") }
                 OutlinedButton(onClick = { controller?.seekTo((positionMs - 15_000).coerceAtLeast(0)) }) { Text("-15 s") }
-                Button(onClick = {
-                    val c = controller ?: return@Button
-                    if (c.currentMediaItem?.mediaId != item.id) vm.play(item) else vm.togglePlayPause()
-                }) { Text(if (playing) "Pause" else "Play", fontSize = 18.sp) }
+                Button(onClick = { vm.toggleForItem(item) }) {
+                    Text(buttonLabel(item.id, PlayerState(nowPlayingId, nowPlaying, positionMs / 1000.0)), fontSize = 18.sp)
+                }
                 OutlinedButton(onClick = { controller?.seekTo(positionMs + 15_000) }) { Text("+15 s") }
                 OutlinedButton(onClick = { vm.next() }) { Text("⏭") }
             }
@@ -384,8 +388,11 @@ fun PlayerScreen(vm: ListenViewModel, openedId: String) {
             HorizontalDivider()
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 Button(onClick = { vm.feedbackFor = item.id }) { Text("Feedback · notes · 🎤") }
+                OutlinedButton(onClick = { vm.markAd(item) }) { Text("Mark ad") }
                 if (isDisputable(item)) OutlinedButton(onClick = { vm.dispute(item) }) { Text("Disagree with ${item.verdict}") }
             }
+            HorizontalDivider()
+            VerdictBlock(item, items)
             if (item.notes.isNotBlank()) Text("Notes: ${item.notes}", style = MaterialTheme.typography.bodySmall)
         }
     }
@@ -452,6 +459,7 @@ fun SummaryScreen(vm: ListenViewModel, id: String) {
 fun SettingsScreen(vm: ListenViewModel) {
     var baseUrl by remember { mutableStateOf(vm.settings.baseUrl) }
     var device by remember { mutableStateOf(vm.settings.device) }
+    var capGb by remember { mutableStateOf(vm.settings.storageCapGb.toString()) }
     Scaffold(topBar = {
         TopAppBar(
             title = { Text("Settings") },
@@ -461,6 +469,11 @@ fun SettingsScreen(vm: ListenViewModel) {
         Column(Modifier.padding(pad).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedTextField(baseUrl, { baseUrl = it }, label = { Text("Server base URL") }, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(device, { device = it }, label = { Text("Device name") }, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(
+                capGb, { capGb = it.filter { ch -> ch.isDigit() } }, label = { Text("Local storage cap (GB)") },
+                supportingText = { Text("Sync stops downloading audio beyond this; skipped and finished items are evicted first") },
+                singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth(),
+            )
             HorizontalDivider()
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                 Column(Modifier.weight(1f)) {
@@ -483,6 +496,7 @@ fun SettingsScreen(vm: ListenViewModel) {
             Button(onClick = {
                 vm.settings.baseUrl = baseUrl
                 vm.settings.device = device
+                vm.settings.storageCapGb = capGb.toIntOrNull() ?: vm.settings.storageCapGb
                 vm.toast = "Saved"
                 vm.screen = Screen.Queue
             }) { Text("Save") }
