@@ -26,7 +26,8 @@ ENV HOME=/home/app \
     UV_PROJECT_ENVIRONMENT=/opt/venv \
     UV_CACHE_DIR=/home/app/.cache/uv \
     UV_LINK_MODE=copy \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    VSUM_IN_CONTAINER=1
 
 # Pre-create mount points so bind mounts don't end up root-owned.
 RUN mkdir -p /opt/venv /app /home/app/.cache/uv /home/app/.cache/yt-dlp /home/app/.cache/huggingface \

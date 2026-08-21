@@ -352,7 +352,17 @@ def test_merge_results_orders_by_agreement_then_confidence():
     ]
 
 
-def test_agent_commands():
+def test_codex_sandbox_full_access_only_in_container(monkeypatch):
+    monkeypatch.setenv('VSUM_IN_CONTAINER', '1')
+    assert research.codex_sandbox() == 'danger-full-access'
+    monkeypatch.delenv('VSUM_IN_CONTAINER')
+    monkeypatch.setattr(research.Path, 'exists', lambda self: False)
+    assert research.codex_sandbox() == 'workspace-write'
+    monkeypatch.setattr(research.Path, 'exists', lambda self: str(self) == '/.dockerenv')
+    assert research.codex_sandbox() == 'danger-full-access'
+
+
+def test_agent_commands(monkeypatch):
     argv, stdin = research.agent_command('claude', Path('t.json'), Path('/w'))
     assert argv[:2] == ['claude', '-p']
     assert stdin is True
@@ -365,9 +375,16 @@ def test_agent_commands():
     assert argv[-1] == '-'
     assert stdin is True
     # codex's bwrap sandbox needs user namespaces, which Docker's default seccomp profile denies
-    # ("bwrap: No permissions to create new namespace"); the research run only writes its own JSON.
+    # ("bwrap: No permissions to create new namespace"): full access only inside the container.
+    monkeypatch.setenv('VSUM_IN_CONTAINER', '1')
+    argv, _ = research.agent_command('codex', Path('t.json'), Path('/w'))
     assert argv[argv.index('-s') + 1] == 'danger-full-access'
     assert 'workspace-write' not in argv
+    monkeypatch.delenv('VSUM_IN_CONTAINER')
+    monkeypatch.setattr(research.Path, 'exists', lambda self: False)
+    argv, _ = research.agent_command('codex', Path('t.json'), Path('/w'))
+    assert argv[argv.index('-s') + 1] == 'workspace-write'
+    assert 'danger-full-access' not in argv
     with pytest.raises(ValueError, match='unknown agent'):
         research.agent_command('gemini', Path('t.json'), Path('/w'))
 
