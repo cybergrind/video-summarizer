@@ -57,7 +57,7 @@ The generated HTML has three collapsible (`<details>`) sections:
 video_summarizer/
   cli.py             # vsum: argument parsing + orchestration
   pipeline.py        # process(url): download -> segments (SponsorBlock) -> transcribe -> segments (LLM) -> summarize -> claims
-  download.py        # yt-dlp wrapper; meta.json {id,title,url,upload_date,channel}
+  download.py        # yt-dlp wrapper; meta.json {id,title,url,upload_date,channel,published_at}
   transcribe.py      # whisper wrapper -> timestamped segments (CUDA, CPU fallback)
   summarize.py       # build prompt, call `claude -p`, write HTML
   prompt.md          # the summarization prompt template

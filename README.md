@@ -225,7 +225,10 @@ fresh without a terminal:
   as their audio is downloaded.
 - **Freshness on a schedule**: `vsum-web --curate-at 06:30` runs curate daily at
   06:30 (server local time), `--curate-every 6` every 6 hours (both off by
-  default, combinable). Or use cron against the endpoint:
+  default for a bare `vsum-web`, combinable). **The Docker container curates
+  every 4 h by default** (`docker-compose.yaml` passes `--curate-every
+  ${CURATE_EVERY:-4}`; set `CURATE_EVERY` in `.env` to change it, `0` disables).
+  Or use cron against the endpoint:
 
   ```cron
   30 6 * * *  /usr/bin/curl -fsS -X POST http://video.lan/api/jobs/curate >/dev/null
@@ -259,7 +262,13 @@ research notes), and ranks them in two stages:
 The **picker** then fills an hours budget (`--hours`, default 5.0) by priority
 — unknown durations count as 20 min, an item that does not fit is skipped so a
 shorter one further down can still make it — and reserves `--explore` (0.15)
-of the budget for picks tagged `explore`/`off-profile`. Two diversity rules keep
+of the budget for picks tagged `explore`/`off-profile`. Freshness is a mild
+preference at both stages: the ranker sees each candidate's `published_at` and
+age (`5h ago` / `3d ago`) and is told to prefer the newer of two comparable
+items, and the picker fills at least `--fresh-share` (0.5, `0` = off) of the
+main budget first from items published within 48 h (when that many exist —
+otherwise it takes whatever fresh items there are), breaking equal priorities
+newest-first. Two diversity rules keep
 a queue from being three videos of one feed on one topic: at most
 `--max-per-channel` (default 2, `0` = off) picks per channel, and each pass
 takes the best-priority candidate that still fits from the least-represented
@@ -289,12 +298,15 @@ VSUM_PROXY='socks5h://user:pass@host:port' uv run vsum-recommend        # region
 
 Each pick lives in `out/agents/<run>/<id>-<slug>/` with the usual artifacts
 plus `curator.json` (`priority`, `channel`, `reason`, `topic`, `reason_tags`,
-`explore`, `links`, `sources`, `evidence`, `assessed{verdict, priority,
-reason, reason_tags, overlaps}`); `picks.json` carries the same ranker fields
-plus `summarize`. `GET /api/manifest` lists every item that has audio
-(summarized or not) with its effective priority, verdict, `topic`,
-`reason_tags`, `links` (the ranker's vault evidence), `explore`, `assess_tags`
-and `overlaps`, minus items you finished or skipped (a later `dispute` brings an
+`explore`, `links`, `sources`, `evidence`, `upload_date`, `published_at`,
+`assessed{verdict, priority, reason, reason_tags, overlaps}`); `picks.json`
+carries the same ranker fields plus `summarize`. `GET /api/manifest` lists
+every item that has audio (summarized or not) with its effective priority,
+verdict, `topic`, `reason_tags`, `links` (the ranker's vault evidence),
+`explore`, `assess_tags`, `overlaps`, `published` (upload day, `YYYYMMDD`) and
+`published_at` (full ISO-8601 UTC instant — from yt-dlp's `timestamp` or the
+RSS `<published>`; when only the day is known it is that day at 00:00 UTC, so
+ages can then read up to 24 h too old), minus items you finished or skipped (a later `dispute` brings an
 item back; see **Feedback**); the Android app in `android/` syncs from it and posts
 feedback events (see below). The digest (`digest.html`) shows topic and tags
 per pick, a "From your asks" section and **proposed rules** (see below). See `android/README.md`,
@@ -409,7 +421,8 @@ ratings can weigh them:
 
 **Feed sources** (`video_summarizer/sources.py`, cheap, no LLM) — a `Source` is
 anything with `fetch(ctx) -> list[Candidate]`; `Candidate` is a dataclass
-`{id, title, channel, channel_id, url, published, duration, source, evidence}`.
+`{id, title, channel, channel_id, url, published, published_at, duration, source, evidence}`
+(`published` is the day `YYYY-MM-DD`, `published_at` the full ISO timestamp when the source has one — RSS does; yt-dlp's probe fills `timestamp`/`release_timestamp` later).
 
 | source tag | what |
 |---|---|
@@ -450,10 +463,17 @@ exposure list, output contract) goes to every agent in parallel:
 | `pi` | `pi --provider kimi-coding --model k3 -p --no-session --no-extensions --no-skills --no-prompt-templates --no-context-files --tools bash,write <brief>` (`KIMI_API_KEY` from the environment, e.g. `.envrc`) |
 | `codex` | `codex exec --skip-git-repo-check --ephemeral -s workspace-write -C <workdir> -c tools.web_search=true -o <workdir>/codex-last.txt -` (brief on stdin) |
 
-Environment: `VSUM_PI_BIN` points the `pi` runner at a machine-specific
-launcher (default: `pi` from `PATH`); `KIMI_API_KEY` is what that launcher
-needs (keep it in `.envrc`, gitignored — `set -a; source .envrc; set +a`);
-`VSUM_PROXY` (`socks5h://…`) is the region-search proxy for `vsum-recommend`.
+Environment: `VSUM_RESEARCH_AGENTS` (comma-separated) is the default agent set
+for `--agents` and for the server's research job (unset: `claude,pi,codex`;
+`docker-compose.yaml` sets it to the runners verified inside the image);
+`VSUM_PI_BIN` points the `pi` runner at a machine-specific launcher (default:
+`pi` from `PATH`); `KIMI_API_KEY` is what that launcher needs (keep it in
+`.envrc`, gitignored — `set -a; source .envrc; set +a`); `VSUM_PROXY`
+(`socks5h://…`) is the region-search proxy for `vsum-recommend`. Before a run,
+every requested agent's binary is looked up on `PATH`: a missing one is logged
+as a `WARNING` with the fix (install / `VSUM_PI_BIN` / Docker mount) and listed
+under `runners_missing` in the note's `.json` sidecar, so a run that silently
+degraded to fewer agents is visible in `out/jobs/research.log`.
 
 All three must produce the same JSON:
 
@@ -519,8 +539,18 @@ docker compose up -d --build
   D-Bus socket (`/run/user/1000/bus`) is mounted so yt-dlp can fetch Brave's
   cookie key from the GNOME keyring — the keyring must be unlocked, exactly as
   for local runs. Age-restricted videos work.
-- **claude**: `~/.claude` and `~/.claude.json` are mounted, so the container
-  uses your existing `claude` login.
+- **Agent CLIs**: the image installs `claude` (official installer), Node 24 and
+  `npm i -g @openai/codex @earendil-works/pi-coding-agent` (versions pinned via
+  the `CODEX_VERSION` / `PI_VERSION` build args) under `/home/app/.local`. Auth
+  is never baked in: `~/.claude` + `~/.claude.json` (claude login) and `~/.codex`
+  (codex login; read-write because codex refreshes its tokens and writes logs
+  there) are mounted from the host, and `KIMI_API_KEY` is passed through from
+  the shell that runs `docker compose up` (`${KIMI_API_KEY:-}` in compose;
+  direnv loads it from the gitignored `.envrc`, so run compose from a shell
+  where it is exported, or `set -a; source .envrc; set +a` first).
+  `VSUM_RESEARCH_AGENTS` in compose names the runners that were verified
+  end-to-end inside the container; `pi` is used from `PATH` there (`VSUM_PI_BIN`
+  is a host-only convenience).
 - **GPU**: uses the `nvidia` container runtime (`runtime: nvidia` +
   `NVIDIA_VISIBLE_DEVICES`). Set `WHISPER_DEVICE=cpu` / `WHISPER_MODEL=...` in a
   `.env` file to change defaults.
