@@ -1061,3 +1061,7 @@ def test_main_fast_ask_skips_feeds_and_summaries(tmp_path: Path, monkeypatch):
     [run_dir] = list((out_root / 'agents').iterdir())
     assert run_dir.name.endswith('-ask')
     assert (run_dir / 'picks.json').is_file()
+
+
+def test_parse_langs_normalises_regional_tags():
+    assert recommend.parse_langs('en-US,RU_ru') == {'en', 'ru'}

@@ -4,7 +4,7 @@ import socket
 import subprocess
 import threading
 import time
-from datetime import date, datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -173,7 +173,7 @@ def test_counts_from_latest_run_and_vault(tmp_path: Path):
     (asks / 'x.md').write_text('---\nid: 1\nstatus: open\n---\n# x\n')
     (asks / 'y.md').write_text('---\nid: 2\nstatus: done\n---\n# y\n')
     (tmp_path / 'kb' / 'research').mkdir()
-    today = date.today().isoformat()  # `notes` counts notes written today
+    today = datetime.now(UTC).date().isoformat()  # `notes` counts notes written today (UTC)
     (tmp_path / 'kb' / 'research' / f'{today}-x.md').write_text('# n\n')
     (tmp_path / 'kb' / 'research' / '2020-01-01-old.md').write_text('# old\n')
     assert jobs_mod.counts(tmp_path, 'curate') == {'run': '2026-08-20-ab', 'picks': 2, 'summarized': 1}

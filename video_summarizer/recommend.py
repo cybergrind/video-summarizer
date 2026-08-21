@@ -433,8 +433,9 @@ def _fmt_row(r: dict, now: datetime | None = None, stats: dict[str, dict[str, in
 
 
 def parse_langs(raw: str | None) -> set[str] | None:
-    """`--langs` value -> lowercase set; None (= no language filter) for an empty string."""
-    langs = {part.strip().lower() for part in (raw or '').split(',') if part.strip()}
+    """`--langs` value -> set of lowercase primary subtags (`en-US` -> `en`); None (= no
+    language filter) for an empty string."""
+    langs = {sources.primary_lang(part) for part in (raw or '').split(',') if part.strip()}
     return langs or None
 
 

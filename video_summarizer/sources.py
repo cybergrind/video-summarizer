@@ -412,6 +412,11 @@ def _haystack(c: Candidate) -> str:
     return f'-{slugify(c.title)}-' + ''.join(f'-{slugify(s)}-' for s in c.sources)
 
 
+def primary_lang(tag: str) -> str:
+    """BCP-47 tag -> lowercase primary subtag (`en-US` / `en_GB` -> `en`)."""
+    return re.split(r'[-_]', tag.strip().lower(), maxsplit=1)[0]
+
+
 def prefilter(
     cands: list[Candidate],
     vault: Path | None,
@@ -443,7 +448,7 @@ def prefilter(
             reasons['too-short'] += 1
         elif c.duration is not None and max_s and c.duration > max_s:
             reasons['too-long'] += 1
-        elif langs and c.lang and c.lang.lower() not in langs:
+        elif langs and c.lang and primary_lang(c.lang) not in langs:
             reasons['lang'] += 1
         elif c.channel and slugify(c.channel) in blocked['channel']:
             reasons['rule-channel'] += 1

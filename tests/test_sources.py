@@ -284,3 +284,20 @@ def test_dedupe_fills_published_at_from_the_other_source():
     merged = sources.dedupe([a, b])
     assert merged[0].published_at == '2026-08-19T10:00:00+00:00'
     assert merged[0].published == '2026-08-19'
+
+
+def test_prefilter_keeps_regional_language_tags():
+    cands = [
+        Candidate(id='us', title='US', lang='en-US'),
+        Candidate(id='gb', title='GB', lang='EN_GB'),
+        Candidate(id='ru', title='RU', lang='ru-RU'),
+        Candidate(id='hi', title='HI', lang='hi-IN'),
+    ]
+    kept = sources.prefilter(cands, None, set(), '', set(), langs={'en', 'ru'})
+    assert [c.id for c in kept] == ['us', 'gb', 'ru']
+
+
+def test_primary_lang():
+    assert sources.primary_lang('en-US') == 'en'
+    assert sources.primary_lang('RU_ru') == 'ru'
+    assert sources.primary_lang(' hi ') == 'hi'
