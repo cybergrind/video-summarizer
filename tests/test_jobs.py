@@ -133,6 +133,14 @@ def test_command_lines():
     cmd = command('research', {'questions': 2}, out_root=Path('/o'))
     assert cmd[1:] == ['-m', 'video_summarizer.research', '--out', '/o', 'run', '--questions', '2']
     assert command('research', {}, out_root=Path('/o'))[1:] == ['-m', 'video_summarizer.research', '--out', '/o', 'run']
+    cmd = command('curate', {'fast': True, 'ask': 'rust io_uring', 'hours': None}, out_root=Path('/o'))
+    assert cmd[1:] == ['-m', 'video_summarizer.recommend', '--out', '/o', '--fast', '--ask', 'rust io_uring']
+    assert command('curate', {'fast': False}, out_root=Path('/o'))[1:] == [
+        '-m',
+        'video_summarizer.recommend',
+        '--out',
+        '/o',
+    ]
 
 
 def test_subprocess_runner_logs_output_and_sets_lock_env(tmp_path: Path, monkeypatch):
@@ -189,7 +197,37 @@ def test_schedule_submits_curate_when_due(tmp_path: Path):
     time.sleep(0.05)
     assert calls == []
     clock[0] = datetime(2026, 8, 21, 11, 0, 1)
-    _wait(lambda: calls == ['curate'])
+    _wait(lambda: calls == ['reconcile', 'curate'])
     time.sleep(0.05)
-    assert calls == ['curate']  # not re-fired until the next slot
+    assert calls == ['reconcile', 'curate']  # reconcile first, then curate; not re-fired until the next slot
     assert thread.daemon
+
+
+def test_reconcile_kind_and_then_chain():
+    assert 'reconcile' in jobs_mod.JOB_KINDS
+    assert command('reconcile', {}, out_root=Path('/o'))[1:] == [
+        '-m',
+        'video_summarizer.kb',
+        '--out',
+        '/o',
+        'reconcile',
+    ]
+    assert command('reconcile', {'agent': 'claude'}, out_root=Path('/o'))[-2:] == ['--agent', 'claude']
+
+
+def test_then_accepts_a_list_chain(tmp_path: Path):
+    calls: list[tuple[str, dict]] = []
+
+    def runner(kind: str, opts: dict, log: Path) -> None:
+        calls.append((kind, opts))
+        if opts.get('fail'):
+            raise RuntimeError('no')
+
+    jobs = Jobs(tmp_path, runner=runner)
+    jobs.submit('research', {'questions': 1}, then=[('reconcile', {}), ('curate', {'hours': 1})])
+    jobs.wait(3)
+    assert calls == [('research', {'questions': 1}), ('reconcile', {}), ('curate', {'hours': 1})]
+    calls.clear()
+    jobs.submit('research', then=[('reconcile', {'fail': True}), ('curate', {})])
+    jobs.wait(3)
+    assert calls == [('research', {}), ('reconcile', {'fail': True})]

@@ -1,4 +1,5 @@
-"""Background jobs inside the web app: `curate` (vsum-recommend) and `research` (vsum-research).
+"""Background jobs inside the web app: `curate` (vsum-recommend), `research` (vsum-research) and
+`reconcile` (vsum-kb reconcile, best effort).
 
 One job at a time per kind; a submit while the kind is running queues exactly one follow-up run
 (latest opts win), like the kb rebuild debounce. Each kind has a file lock `out/jobs/<kind>.lock`
@@ -25,13 +26,20 @@ from video_summarizer.summarize import looks_like_html
 
 log = logging.getLogger(__name__)
 
-JOB_KINDS = ('curate', 'research')
+JOB_KINDS = ('curate', 'research', 'reconcile')
 JOBS_DIR = Path('jobs')
 LOCK_HELD_ENV = 'VSUM_JOB_LOCK_HELD'  # set for the subprocess: the server already holds its lock
-MODULES = {'curate': 'video_summarizer.recommend', 'research': 'video_summarizer.research'}
+MODULES = {
+    'curate': 'video_summarizer.recommend',
+    'research': 'video_summarizer.research',
+    'reconcile': 'video_summarizer.kb',
+}
+SUBCOMMAND = {'research': 'run', 'reconcile': 'reconcile'}
 
 # (kind, opts, log path) -> None; raises on failure.
 Runner = Callable[[str, dict, Path], None]
+# Follow-up jobs submitted in order after a success: one (kind, opts) or a chain of them.
+Then = tuple[str, dict] | list[tuple[str, dict]] | None
 
 
 class JobBusy(RuntimeError):
@@ -61,11 +69,15 @@ def job_lock(out_root: Path, kind: str, block: bool = True) -> Iterator[None]:
 def command(kind: str, opts: dict, out_root: Path = Path('out')) -> list[str]:
     """CLI line for a job (the venv's python -m, so it also works in the container without `uv`)."""
     cmd = [sys.executable, '-m', MODULES[kind], '--out', str(out_root)]
-    if kind == 'research':
-        cmd.append('run')
+    if kind in SUBCOMMAND:
+        cmd.append(SUBCOMMAND[kind])
     for key, value in opts.items():
-        if value is not None:
-            cmd += [f'--{key.replace("_", "-")}', f'{value:g}' if isinstance(value, float) else str(value)]
+        flag = f'--{key.replace("_", "-")}'
+        if isinstance(value, bool):
+            if value:
+                cmd.append(flag)  # store_true flags take no value
+        elif value is not None:
+            cmd += [flag, f'{value:g}' if isinstance(value, float) else str(value)]
     return cmd
 
 
@@ -87,7 +99,16 @@ def subprocess_runner(out_root: Path) -> Runner:
 
 def counts(out_root: Path, kind: str) -> dict:
     """Cheap numbers for the status: curate -> latest run dir with picks/summarized; research ->
-    open asks and notes written today."""
+    open asks and notes written today; reconcile -> aliases in effect and the last run."""
+    if kind == 'reconcile':
+        try:
+            overlay = json.loads((out_root / 'kb' / 'reconcile.json').read_text())
+        except json.JSONDecodeError, OSError:
+            return {}
+        if not isinstance(overlay, dict):
+            return {}
+        aliases = overlay.get('aliases') if isinstance(overlay.get('aliases'), dict) else {}
+        return {'aliases': len(aliases), 'last': overlay.get('updated')}
     if kind == 'curate':
         agents = out_root / 'agents'
         runs = sorted((d for d in agents.iterdir() if d.is_dir()), key=lambda d: d.name) if agents.is_dir() else []
@@ -142,7 +163,7 @@ class Jobs:
         self.on_done = on_done
         self._lock = threading.Lock()
         self._threads: dict[str, threading.Thread] = {}
-        self._queued: dict[str, tuple[dict, tuple[str, dict] | None] | None] = {}
+        self._queued: dict[str, tuple[dict, list[tuple[str, dict]]] | None] = {}
         self._status: dict[str, dict] = {
             k: {'kind': k, 'state': 'idle', 'started': None, 'finished': None, 'error': None, 'queued': False}
             for k in JOB_KINDS
@@ -154,12 +175,13 @@ class Jobs:
 
     # -- public ----------------------------------------------------------------------------------
 
-    def submit(self, kind: str, opts: dict | None = None, then: tuple[str, dict] | None = None) -> dict:
+    def submit(self, kind: str, opts: dict | None = None, then: Then = None) -> dict:
         """Start `kind` now, or queue one follow-up run if it is already running. `then` is a
-        (kind, opts) job submitted after this one succeeds."""
+        (kind, opts) job, or a chain of them, submitted in order after this one succeeds."""
         if kind not in JOB_KINDS:
             raise ValueError(f'unknown job kind {kind!r}')
         opts = dict(opts or {})
+        then = [then] if isinstance(then, tuple) else list(then or [])
         with self._lock:
             thread = self._threads.get(kind)
             if thread is not None and thread.is_alive():
@@ -171,7 +193,7 @@ class Jobs:
                 thread = self._start(kind, opts, then)
         return self.status()[kind]
 
-    def _start(self, kind: str, opts: dict, then: tuple[str, dict] | None) -> threading.Thread:
+    def _start(self, kind: str, opts: dict, then: list[tuple[str, dict]]) -> threading.Thread:
         """Spawn the worker thread (caller holds self._lock)."""
         self._status[kind].update(
             {'state': 'waiting', 'started': _now(), 'finished': None, 'error': None, 'opts': opts, 'queued': False}
@@ -231,7 +253,7 @@ class Jobs:
             self._status[kind].update(fields)
             self._write(kind)
 
-    def _work(self, kind: str, opts: dict, then: tuple[str, dict] | None) -> None:
+    def _work(self, kind: str, opts: dict, then: list[tuple[str, dict]]) -> None:
         while True:
             ok = self._run_once(kind, opts)
             if self.on_done is not None:
@@ -239,8 +261,8 @@ class Jobs:
                     self.on_done(kind, ok)
                 except Exception:
                     log.exception('on_done hook failed')
-            if ok and then is not None:
-                self.submit(*then)
+            if ok and then:
+                self.submit(then[0][0], then[0][1], then=then[1:])
             with self._lock:
                 queued = self._queued.pop(kind, None)
                 if queued is None:
@@ -300,15 +322,16 @@ def schedule(
     tick: float = 60,
     now: Callable[[], datetime] = datetime.now,
 ) -> threading.Thread:
-    """Daemon thread submitting a curate job at every slot from next_run (no-op when neither is set)."""
+    """Daemon thread submitting reconcile (best effort, exits 0 even when the agent fails) and then
+    curate at every slot from next_run (no-op when neither is set)."""
     due = next_run(now(), at, every)
 
     def loop() -> None:
         nonlocal due
         while due is not None:
             if now() >= due:
-                log.info('scheduled curate due (%s)', due)
-                jobs.submit('curate', opts)
+                log.info('scheduled reconcile+curate due (%s)', due)
+                jobs.submit('reconcile', then=[('curate', dict(opts or {}))])
                 due = next_run(now(), at, every)
             threading.Event().wait(tick)
 

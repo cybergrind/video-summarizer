@@ -43,8 +43,9 @@ log = logging.getLogger(__name__)
 FLAT_FMT = '%(id)s\t%(channel)s\t%(duration)s\t%(view_count)s\t%(title)s'
 PROBE_FMT = (
     '%(id)s\t%(upload_date)s\t%(view_count)s\t%(duration)s\t%(channel)s\t%(title)s'
-    '\t%(timestamp)s\t%(release_timestamp)s'
+    '\t%(timestamp)s\t%(release_timestamp)s\t%(language)s'
 )
+DEFAULT_LANGS = 'en,ru'
 FRESH_HOURS = 48  # the picker's `fresh_share` floor counts items published within this window
 TRENDS_RSS = 'https://trends.google.com/trending/rss?geo={geo}'
 PROMPTS = Path(__file__).parent / 'recommend_prompts'
@@ -68,6 +69,8 @@ MAX_TOPIC_WORDS = 5
 SEED_TOPIC_WORDS = 3
 SEED_STOPWORDS = frozenset(['a', 'an', 'as', 'the', 'of', 'for', 'in', 'on', 'to', 'vs', 'with'])
 DEFAULT_BATCH = 30
+FAST_CAP = 30  # --fast: at most one rank batch of candidates
+FAST_AREAS = 2  # --fast: the ask text plus this many top profile areas are searched
 UNKNOWN_DURATION_S = 20 * 60
 OVERLAP_VIDEOS = 5
 
@@ -131,10 +134,11 @@ def probe(ids: list[str], workers: int = 6, chunk: int = PROBE_CHUNK) -> dict[st
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         for lines in pool.map(one, chunks):
             for line in lines:
-                parts = line.split('\t', 7)
-                if len(parts) != 8:
+                parts = line.split('\t', 8)
+                if len(parts) not in (8, 9):
                     continue
-                vid, date, views, duration, channel, title, ts, release_ts = parts
+                vid, date, views, duration, channel, title, ts, release_ts = parts[:8]
+                lang = parts[8] if len(parts) == 9 else 'NA'
                 out[vid] = {
                     'id': vid,
                     'upload_date': None if date == 'NA' else date,
@@ -144,6 +148,7 @@ def probe(ids: list[str], workers: int = 6, chunk: int = PROBE_CHUNK) -> dict[st
                     'channel': None if channel == 'NA' else channel,
                     'title': title,
                     'url': f'https://www.youtube.com/watch?v={vid}',
+                    'lang': None if lang in ('NA', '') else lang,
                 }
     if len(out) < len(ids):
         log.warning('probe: %d of %d ids returned no metadata', len(ids) - len(out), len(ids))
@@ -340,6 +345,7 @@ def extra_candidates(
     today: datetime,
     profile: str = '',
     search_areas: int = 6,
+    langs: set[str] | None = None,
 ) -> list[dict]:
     """RSS subscriptions + trusted channels + back-catalog/related of liked videos + this week's
     YouTube search for the profile's top `search_areas` interest areas + research notes, through
@@ -360,7 +366,7 @@ def extra_candidates(
         cutoff = (today - timedelta(days=days)).strftime('%Y-%m-%d')
         rows = [
             c.row()
-            for c in sources.prefilter(feeds, vault, exposure, rules, set(), allow=allow)
+            for c in sources.prefilter(feeds, vault, exposure, rules, set(), langs=langs, allow=allow)
             if not c.published or c.published >= cutoff
         ]
         seen = {r['id'] for r in rows}
@@ -407,15 +413,29 @@ def age_label(r: dict, now: datetime) -> str:
     return f'{hours}h ago' if hours < 24 else f'{hours // 24}d ago'
 
 
-def _fmt_row(r: dict, now: datetime | None = None) -> str:
+def _fmt_row(r: dict, now: datetime | None = None, stats: dict[str, dict[str, int]] | None = None) -> str:
+    """One candidate line for the ranker; `stats` (channel slug -> kb.channel_stats) appends the
+    channel's finished/skipped history when the vault knows the channel."""
     mins = (r.get('duration') or 0) // 60
     now = now or datetime.now(UTC)
+    st = (stats or {}).get(kb.slugify(str(r['channel']))) if r.get('channel') else None
     return (
         f'- id={r["id"]} | {r.get("published_at") or r.get("upload_date")} | {age_label(r, now)} | {mins} min | '
         f'{r.get("view_count")} views | '
         f'{r.get("channel")} | {r["title"]} | src={",".join(r["sources"])}'
         + (f' | evidence={r["evidence"]}' if r.get('evidence') else '')
+        + (
+            f' | channel-stats: finished {st["finished"]}, skipped {st["skipped"]} (early {st["early_skips"]})'
+            if st
+            else ''
+        )
     )
+
+
+def parse_langs(raw: str | None) -> set[str] | None:
+    """`--langs` value -> lowercase set; None (= no language filter) for an empty string."""
+    langs = {part.strip().lower() for part in (raw or '').split(',') if part.strip()}
+    return langs or None
 
 
 def topic_slug(raw: object, known: list[str]) -> str | None:
@@ -508,6 +528,8 @@ def rank(
     agent_cmd: str | None = None,
     workers: int = RANK_WORKERS,
     now: datetime | None = None,
+    channel_stats: dict[str, dict[str, int]] | None = None,
+    langs: set[str] | None = None,
 ) -> list[dict]:
     """Stage 2: claude ranks the (stage-1 filtered) candidates over the vault context, in batches
     of `batch_size` (`workers` in parallel; a batch whose call fails twice is skipped, not fatal);
@@ -522,8 +544,9 @@ def rank(
         def prompt_for(batch: list[dict]) -> str:
             return template.format(
                 context=context_text or '(empty knowledge base)',
-                candidates='\n'.join(_fmt_row(r, now) for r in batch) or '(none)',
+                candidates='\n'.join(_fmt_row(r, now, channel_stats) for r in batch) or '(none)',
                 geo=geo,
+                langs=', '.join(sorted(langs)) if langs else 'any',
                 topics=', '.join(known) or '(none yet — create sparingly)',
                 tags=', '.join(REASON_TAGS),
             )
@@ -574,9 +597,12 @@ def seed_topics(out_root: Path, profile: str) -> list[str]:
     return known
 
 
-def stage1(rows: list[dict], out_root: Path, exclude: set[str], max_s: int | None = None) -> list[dict]:
+def stage1(
+    rows: list[dict], out_root: Path, exclude: set[str], max_s: int | None = None, langs: set[str] | None = None
+) -> list[dict]:
     """Stage 1 (code, no LLM): `sources.prefilter` over the merged candidate rows — exposure from
-    events + vault + local artifacts + `exclude` (YT history/library), rules.md, duration bounds.
+    events + vault + local artifacts + `exclude` (YT history/library), rules.md, duration bounds,
+    and (`langs`) the probe's language: a candidate whose known language is outside the set is dropped.
     A currently disputed video (feedback.effective_state) overrides every exclusion and stays
     rankable. Extra row keys survive."""
     vault = out_root / KB_DIR
@@ -592,12 +618,16 @@ def stage1(rows: list[dict], out_root: Path, exclude: set[str], max_s: int | Non
             duration=r.get('duration'),
             source=','.join(r.get('sources') or []),
             evidence=r.get('evidence'),
+            lang=r.get('lang'),
         )
         for r in rows
     ]
     reasons: Counter[str] = Counter()
     kept = {
-        c.id for c in sources.prefilter(cands, vault, exposure, rules, set(), max_s=max_s, allow=allow, reasons=reasons)
+        c.id
+        for c in sources.prefilter(
+            cands, vault, exposure, rules, set(), max_s=max_s, langs=langs, allow=allow, reasons=reasons
+        )
     }
     out = [r for r in rows if r['id'] in kept]
     log.info('stage 1: %d of %d candidates kept; drops: %s', len(out), len(rows), dict(reasons))
@@ -621,9 +651,12 @@ def pick(
     long_share: float = 0.4,
     fresh_share: float = 0.5,
     now: datetime | None = None,
+    channel_caps: dict[str, int] | None = None,
 ) -> list[dict]:
     """Fill an hours budget with `explore` of it reserved for explore/off-profile picks (unused
-    reserve flows back) and at most `max_per_channel` items per channel (None/0 = no cap).
+    reserve flows back) and at most `max_per_channel` items per channel (None/0 = no cap; a
+    `channel_caps` entry (slug -> n, from kb.channel_caps) lowers it for a channel the listener keeps
+    skipping, but never raises it).
     Diversity: each pass takes the best-priority candidate that still fits from the least
     represented topic / source family / duration-bin bucket, so a queue is not three videos from
     one feed on one topic, nor five hour-long podcasts; items longer than an hour may together take
@@ -635,6 +668,12 @@ def pick(
     budget = hours * 3600
     reserve = budget * max(0.0, min(1.0, explore))
     now = now or datetime.now(UTC)
+
+    caps = channel_caps or {}
+
+    def cap_for(r: dict) -> int | None:
+        own = caps.get(kb.slugify(str(r['channel'])))
+        return min(max_per_channel, own) if max_per_channel and own else (own or max_per_channel)
 
     def _recency(r: dict) -> float:  # newer first: negative seconds since publication, unknown last
         then = published_instant(r)
@@ -676,7 +715,7 @@ def pick(
                 if not r['summarize']
                 and (r.get('duration') or default_s) <= limit
                 and (not _is_long(r) or (r.get('duration') or default_s) <= long_left)
-                and not (max_per_channel and r.get('channel') and by_channel[str(r['channel'])] >= max_per_channel)
+                and not (r.get('channel') and (cap := cap_for(r)) and by_channel[str(r['channel'])] >= cap)
             ]
             if not fits:
                 return limit
@@ -1046,6 +1085,49 @@ Google Trends {e(geo)}.</p>
     return out
 
 
+def fast_candidates(
+    run_dir: Path,
+    out_root: Path,
+    exclude: set[str],
+    today: datetime,
+    profile: str,
+    ask: str,
+    langs: set[str] | None = None,
+) -> list[dict]:
+    """The ask fast lane: a this-week YouTube search for the ask text and the profile's top
+    FAST_AREAS areas plus the research notes, prefiltered, probed and capped at FAST_CAP (one rank
+    batch). No personal feeds, no region trends, no RSS/trusted/related — minutes, not an hour."""
+
+    def make() -> list[dict]:
+        vault = out_root / KB_DIR
+        ctx = sources.Context(vault=vault, yt=_yt, http=_http)
+        rules = (vault / 'rules.md').read_text() if (vault / 'rules.md').is_file() else ''
+        allow = disputed(out_root)
+        exposure = (exclude | exposure_ids(out_root)) - allow
+        areas = [ask.strip(), *(a for a in sources.profile_areas(profile, FAST_AREAS) if a != ask.strip())]
+        found = sources.collect([sources.ProfileSearch(areas)], ctx)
+        # research rows first (they answer asks), then the searches fill up to the cap
+        rows = [r for r in research_candidates(out_root, 30, today) if r['id'] not in exposure]
+        seen = {r['id'] for r in rows}
+        rows += [
+            c.row()
+            for c in sources.prefilter(found, vault, exposure, rules, set(), langs=langs, allow=allow)
+            if c.id not in seen
+        ]
+        rows = rows[:FAST_CAP]
+        meta = _cached(run_dir, 'probe_fast.json', lambda: probe([r['id'] for r in rows]))
+        out = []
+        for row in rows:
+            m = meta.get(row['id']) or {}
+            merged = {**row, **{k: v for k, v in m.items() if v is not None}}
+            if merged.get('duration') and merged['duration'] < 120:
+                continue
+            out.append(merged)
+        return out
+
+    return _cached(run_dir, 'candidates_fast.json', make)
+
+
 # ------------------------------------------------------------------------ main
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
@@ -1053,6 +1135,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument('--out', type=Path, default=Path('out'))
     ap.add_argument('--run', type=Path, help='resume this run dir (default: new out/agents/<date>-<hex>)')
+    ap.add_argument(
+        '--fast',
+        action='store_true',
+        help=f'ask fast lane: search the --ask text + top profile areas and research notes only, {FAST_CAP} '
+        'candidates, no summaries, run dir <date>-<hex>-ask',
+    )
+    ap.add_argument('--ask', default=None, metavar='TEXT', help='the ask text the fast lane searches for')
     ap.add_argument('--days', type=int, default=7, help='freshness window (default 7)')
     ap.add_argument('--geo', default='BY', help='Google Trends region (default BY)')
     ap.add_argument(
@@ -1090,6 +1179,11 @@ def build_parser() -> argparse.ArgumentParser:
         help='cap on picks from one channel in the budget (default 2, 0 = off)',
     )
     ap.add_argument('--max-minutes', type=int, default=240, help='stage-1 upper duration bound (default 240)')
+    ap.add_argument(
+        '--langs',
+        default=DEFAULT_LANGS,
+        help=f'comma-separated languages kept at stage 1 and told to the ranker (default {DEFAULT_LANGS}; empty = off)',
+    )
     ap.add_argument('--batch', type=int, default=DEFAULT_BATCH, help='candidates per ranking call (default 30)')
     ap.add_argument('--agent-cmd', default=None, help='command replacing `claude -p` for rank/assess (stdin prompt)')
     ap.add_argument('--whisper-device', default='cuda')
@@ -1119,8 +1213,11 @@ def _main(argv: list[str] | None = None) -> int:
         level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s', datefmt='%H:%M:%S'
     )
 
+    if args.fast and not args.ask:
+        build_parser().error('--fast needs --ask TEXT')
     today = datetime.now(UTC)
-    run_dir = args.run or args.out / 'agents' / f'{today:%Y-%m-%d}-{secrets.token_hex(2)}'
+    suffix = '-ask' if args.fast else ''
+    run_dir = args.run or args.out / 'agents' / f'{today:%Y-%m-%d}-{secrets.token_hex(2)}{suffix}'
     run_dir.mkdir(parents=True, exist_ok=True)
     log.info('run dir: %s', run_dir)
 
@@ -1128,16 +1225,24 @@ def _main(argv: list[str] | None = None) -> int:
     library = _cached(run_dir, 'library.json', lambda: local_library(args.out))
     profile = build_profile(run_dir, hist, library)
     exclude = {h['id'] for h in hist} | {x['id'] for x in library}
+    langs = parse_langs(args.langs)
 
-    personal = personal_candidates(run_dir, exclude, args.days, today, args.rec, args.subs)
-    topics, region = region_candidates(run_dir, args.geo, args.proxy, exclude, args.days, today, args.per_topic)
-    try:
-        extra = extra_candidates(run_dir, args.out, exclude, args.days, today, profile, args.search_areas)
-    except Exception:
-        log.exception('feeds/research candidates failed (continuing without them)')
-        extra = []
-    log.info('candidates: %d personal, %d feeds/research, %d %s', len(personal), len(extra), len(region), args.geo)
-    cands = stage1(_merge(personal + extra + region), args.out, exclude, max_s=args.max_minutes * 60)
+    if args.fast:
+        topics: list[dict] = []
+        fast = fast_candidates(run_dir, args.out, exclude, today, profile, args.ask, langs)
+        log.info('fast lane for %r: %d candidates', args.ask, len(fast))
+        cands = stage1(_merge(fast), args.out, exclude, max_s=args.max_minutes * 60, langs=langs)[:FAST_CAP]
+        args.summarize = 0
+    else:
+        personal = personal_candidates(run_dir, exclude, args.days, today, args.rec, args.subs)
+        topics, region = region_candidates(run_dir, args.geo, args.proxy, exclude, args.days, today, args.per_topic)
+        try:
+            extra = extra_candidates(run_dir, args.out, exclude, args.days, today, profile, args.search_areas, langs)
+        except Exception:
+            log.exception('feeds/research candidates failed (continuing without them)')
+            extra = []
+        log.info('candidates: %d personal, %d feeds/research, %d %s', len(personal), len(extra), len(region), args.geo)
+        cands = stage1(_merge(personal + extra + region), args.out, exclude, max_s=args.max_minutes * 60, langs=langs)
 
     known_topics = seed_topics(args.out, profile)
     context_text = kb.context(args.out, 'rank', known_topics) + f'\n## Listener profile (YouTube history)\n{profile}\n'
@@ -1150,9 +1255,17 @@ def _main(argv: list[str] | None = None) -> int:
         batch_size=args.batch,
         agent_cmd=args.agent_cmd,
         now=today,
+        channel_stats=kb.channel_stats_from_vault(args.out),
+        langs=langs,
     )
     picks = pick(
-        ranked, args.hours, args.explore, max_per_channel=args.max_per_channel, fresh_share=args.fresh_share, now=today
+        ranked,
+        args.hours,
+        args.explore,
+        max_per_channel=args.max_per_channel,
+        fresh_share=args.fresh_share,
+        now=today,
+        channel_caps=kb.channel_caps(args.out),
     )
     save_picks(run_dir, picks)
     if args.summarize != 0:

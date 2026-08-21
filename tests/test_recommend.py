@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -933,3 +934,130 @@ def test_cli_accepts_fresh_share():
     args = recommend.build_parser().parse_args(['--fresh-share', '0.3'])
     assert args.fresh_share == pytest.approx(0.3)
     assert recommend.build_parser().parse_args([]).fresh_share == pytest.approx(0.5)
+
+
+def test_stage1_drops_non_en_ru_candidates_from_probe_language(tmp_path: Path):
+    out_root = tmp_path / 'out'
+    (out_root / 'kb' / 'videos').mkdir(parents=True)
+    rows = [_cand('en1', lang='en'), _cand('de1', lang='de'), _cand('ru1', lang='RU'), _cand('na', lang=None)]
+    kept = recommend.stage1(rows, out_root, set(), langs={'en', 'ru'})
+    assert [r['id'] for r in kept] == ['en1', 'ru1', 'na']
+    assert [r['id'] for r in recommend.stage1(rows, out_root, set(), langs=None)] == ['en1', 'de1', 'ru1', 'na']
+
+
+def test_probe_emits_lang_from_language_field(monkeypatch):
+    def fake_yt(args, **kw):
+        assert args[args.index('--print') + 1].endswith('\t%(language)s')
+        return ['v1\t20260819\t10\t600\tCh\tT\tNA\tNA\tde', 'v2\t20260819\t10\t600\tCh\tT\tNA\tNA\tNA']
+
+    monkeypatch.setattr(recommend, '_yt', fake_yt)
+    meta = recommend.probe(['v1', 'v2'], workers=1)
+    assert meta['v1']['lang'] == 'de'
+    assert meta['v2']['lang'] is None
+
+
+def test_rank_prompt_carries_channel_stats_and_langs(tmp_path: Path, monkeypatch):
+    run_dir = tmp_path / 'out' / 'agents' / 'r1'
+    run_dir.mkdir(parents=True)
+    seen: list[str] = []
+
+    def fake_claude(prompt, target, timeout=600, agent_cmd=None):
+        seen.append(prompt)
+        target.write_text('[{"id": "a", "priority": 1, "reason": "x", "topic": "t"}]')
+        return target.read_text()
+
+    monkeypatch.setattr(recommend, '_claude_file', fake_claude)
+    cands = [_cand('a'), _cand('b', channel='Fresh Face')]
+    stats = {'ch': {'finished': 0, 'skipped': 2, 'early_skips': 2}}
+    recommend.rank(run_dir, 'CTX', cands, 'BY', channel_stats=stats, langs={'ru', 'en'})
+    line_a = next(ln for ln in seen[0].splitlines() if ln.startswith('- id=a '))
+    line_b = next(ln for ln in seen[0].splitlines() if ln.startswith('- id=b '))
+    assert line_a.endswith(' | channel-stats: finished 0, skipped 2 (early 2)')
+    assert 'channel-stats' not in line_b
+    assert 'Only languages en, ru' in seen[0]
+    assert 'Rules from your notes' in seen[0]
+    assert 'channel-stats with 0 finished' in seen[0]
+
+
+def test_pick_honours_per_channel_caps():
+    ranked = [
+        _ranked('a', 1, 600),
+        _ranked('b', 2, 600),
+        {**_ranked('c', 3, 600), 'channel': 'Other'},
+        {**_ranked('d', 4, 600), 'channel': 'Other'},
+        {**_ranked('e', 5, 600), 'channel': 'Other'},
+    ]
+    picks = recommend.pick(ranked, hours=3.0, explore=0.0, max_per_channel=2, channel_caps={'ch': 1})
+    assert [p['id'] for p in picks if p['summarize']] == ['a', 'c', 'd']
+    # a vault cap never raises the global cap
+    picks = recommend.pick(ranked, hours=3.0, explore=0.0, max_per_channel=2, channel_caps={'other': 5})
+    assert [p['id'] for p in picks if p['summarize']] == ['a', 'b', 'c', 'd']
+
+
+def test_cli_has_langs_flag_default_en_ru():
+    args = recommend.build_parser().parse_args([])
+    assert args.langs == 'en,ru'
+    assert recommend.parse_langs('en,ru') == {'en', 'ru'}
+    assert recommend.parse_langs('') is None
+
+
+# --- ask fast lane (--fast --ask) ----------------------------------------------------------------
+def test_cli_fast_ask_flags():
+    args = recommend.build_parser().parse_args(['--fast', '--ask', 'rust io_uring'])
+    assert (args.fast, args.ask) == (True, 'rust io_uring')
+    args = recommend.build_parser().parse_args([])
+    assert (args.fast, args.ask) == (False, None)
+
+
+def test_fast_candidates_search_ask_and_top_areas_plus_research(tmp_path: Path, monkeypatch):
+    from video_summarizer.sources import Candidate
+
+    run_dir = tmp_path / 'run'
+    run_dir.mkdir()
+    out_root = tmp_path / 'out'
+    rdir = out_root / 'kb' / 'research'
+    rdir.mkdir(parents=True)
+    (rdir / '2026-08-19-ask.json').write_text(
+        json.dumps(
+            {'date': '2026-08-19', 'candidates': [{'id': 'res1', 'title': 'R', 'agents': ['claude'], 'why': 'w'}]}
+        )
+    )
+    today = datetime(2026, 8, 20, tzinfo=UTC)
+    used: list = []
+
+    def fake_collect(srcs, ctx):
+        used.append(srcs)
+        return [Candidate(f'v{i}', f'T{i}', source='search:x', published='2026-08-19') for i in range(40)]
+
+    monkeypatch.setattr(recommend.sources, 'collect', fake_collect)
+    monkeypatch.setattr(recommend, 'probe', lambda ids: {i: {'upload_date': '20260819', 'duration': 900} for i in ids})
+    profile = '## Interest areas\n- Rust (weight 5): x\n- Go (weight 2): y\n- Zig (weight 1): z\n'
+    rows = recommend.fast_candidates(run_dir, out_root, set(), today, profile, 'rust io_uring')
+    [search] = used[0]
+    assert isinstance(search, recommend.sources.ProfileSearch)
+    assert search.areas == ['rust io_uring', 'Rust', 'Go']
+    ids = [r['id'] for r in rows]
+    assert 'res1' in ids
+    assert len(rows) <= recommend.FAST_CAP == 30
+    assert (run_dir / 'candidates_fast.json').is_file()
+
+
+def test_main_fast_ask_skips_feeds_and_summaries(tmp_path: Path, monkeypatch):
+    out_root = tmp_path / 'out'
+    out_root.mkdir()
+    calls: list[str] = []
+    boom = lambda *a, **k: (_ for _ in ()).throw(AssertionError('slow source called'))  # noqa: E731
+    for name in ('personal_candidates', 'region_candidates', 'extra_candidates'):
+        monkeypatch.setattr(recommend, name, boom)
+    monkeypatch.setattr(recommend, 'history', list)
+    monkeypatch.setattr(recommend, 'build_profile', lambda *a, **k: '## Interest areas\n- Rust (weight 5): x\n')
+    monkeypatch.setattr(recommend, 'fast_candidates', lambda *a, **k: calls.append('fast') or [_cand('f1')])
+    monkeypatch.setattr(recommend, 'stage1', lambda cands, *a, **k: cands)
+    monkeypatch.setattr(recommend, 'rank', lambda run_dir, ctx, cands, *a, **k: [_ranked('f1', 1, 600)])
+    monkeypatch.setattr(recommend, 'summarize_picks', lambda *a, **k: calls.append('summarize'))
+    monkeypatch.setattr(recommend.kb, 'context', lambda *a, **k: '')
+    assert recommend.main(['--out', str(out_root), '--fast', '--ask', 'rust io_uring']) == 0
+    assert calls == ['fast']
+    [run_dir] = list((out_root / 'agents').iterdir())
+    assert run_dir.name.endswith('-ask')
+    assert (run_dir / 'picks.json').is_file()
