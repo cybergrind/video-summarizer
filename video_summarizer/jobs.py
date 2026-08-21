@@ -12,6 +12,10 @@ carries `{"pid","host","started"}` of the holder (for `status()['stale']` and hu
 truncated on release but never deleted. Subprocesses run in their own session and are killed
 (process group: SIGTERM, 5 s, SIGKILL) after MAX_AGE[kind] seconds. A `running` status found on
 disk at startup belongs to a dead server and is rewritten to `failed` ("server restarted").
+
+In the container the server is pid 1, so grandchildren the job CLIs leave behind (the research
+agents spawn `git`/`sh` and exit without waiting for them) are reparented to it and would stay
+zombies forever; `start_reaper` waits for those, skipping the job children Popen still owns.
 """
 
 import contextlib
@@ -24,6 +28,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -128,12 +133,15 @@ def subprocess_runner(out_root: Path) -> Runner:
             proc = subprocess.Popen(
                 cmd, stdout=fh, stderr=subprocess.STDOUT, env=env, stdin=subprocess.DEVNULL, start_new_session=True
             )
+            _children.add(proc.pid)
             try:
                 code = proc.wait(timeout=max_age)
             except subprocess.TimeoutExpired:
                 _kill_group(proc)
                 fh.write(f'\n[killed: timed out after {max_age:g} s]\n')
                 raise RuntimeError(f'{kind} timed out after {max_age:g} s; see {log_path}') from None
+            finally:
+                _children.discard(proc.pid)
         if code != 0:
             raise RuntimeError(f'{kind} failed (exit {code}); see {log_path}')
 
@@ -150,6 +158,70 @@ def _kill_group(proc: subprocess.Popen) -> None:
             return
         except subprocess.TimeoutExpired:
             continue
+
+
+_children: set[int] = set()  # pids of live job subprocesses (owned by a Popen; never reaped by the reaper)
+PROC = Path('/proc')
+REAP_EVERY_S = 30.0
+
+
+def tracked_children() -> set[int]:
+    """Pids of job subprocesses currently owned by a Popen."""
+    return set(_children)
+
+
+def orphan_zombies(pid: int | None = None, keep: set[int] | None = None, proc: Path = PROC) -> list[int]:
+    """Zombie children of `pid` (default: us) not in `keep` (default: the tracked job children), by
+    reading /proc/<pid>/stat; [] when /proc is unavailable (non-Linux)."""
+    pid = os.getpid() if pid is None else pid
+    keep = tracked_children() if keep is None else keep
+    found = []
+    try:
+        entries = list(proc.iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = entry.joinpath('stat').read_text().rpartition(')')[2].split()
+        except OSError:
+            continue  # exited between listing and reading
+        if len(fields) >= 2 and fields[0] == 'Z' and fields[1] == str(pid) and int(entry.name) not in keep:
+            found.append(int(entry.name))
+    return sorted(found)
+
+
+def reap_orphans() -> list[int]:
+    """waitpid() each orphan zombie reparented to us; returns the pids reaped."""
+    reaped = []
+    for zombie in orphan_zombies():
+        try:
+            if os.waitpid(zombie, os.WNOHANG)[0] == zombie:
+                reaped.append(zombie)
+        except ChildProcessError:
+            continue
+    return reaped
+
+
+def start_reaper(every: float = REAP_EVERY_S) -> threading.Thread:
+    """Daemon thread reaping orphan zombies every `every` seconds (needed when we are pid 1, i.e. the
+    container has no init; harmless otherwise since nothing is reparented to us then)."""
+
+    def loop() -> None:
+        while True:
+            time.sleep(every)
+            try:
+                reaped = reap_orphans()
+            except Exception:
+                log.exception('reaper failed')
+                continue
+            if reaped:
+                log.info('reaped %d orphan zombie(s): %s', len(reaped), reaped)
+
+    thread = threading.Thread(target=loop, name='zombie-reaper', daemon=True)
+    thread.start()
+    return thread
 
 
 def counts(out_root: Path, kind: str) -> dict:

@@ -32,7 +32,7 @@ from video_summarizer.feedback import (
     retired_ids,
     validate_event,
 )
-from video_summarizer.jobs import JOB_KINDS, Jobs, schedule
+from video_summarizer.jobs import JOB_KINDS, Jobs, schedule, start_reaper
 from video_summarizer.nav import build_nav, list_dir, published_at, run_started
 from video_summarizer.pipeline import process
 from video_summarizer.segments import duration_of, load_segments, normalize, user_segments
@@ -600,6 +600,7 @@ def main() -> None:
 
     jobs = Jobs(args.out)
     schedule(jobs, args.curate_at, args.curate_every)
+    start_reaper()  # as the container's pid 1 we inherit the job CLIs' unwaited git/sh children
     app = create_app(
         args.out, runner=runner, transcriber=whisper_transcriber(args.whisper_model, args.whisper_device), jobs=jobs
     )

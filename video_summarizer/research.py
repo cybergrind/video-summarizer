@@ -252,8 +252,11 @@ def agent_command(name: str, target: Path, workdir: Path) -> tuple[list[str], bo
             'exec',
             '--skip-git-repo-check',
             '--ephemeral',
+            # danger-full-access = no bwrap: the workspace-write sandbox needs user namespaces, which
+            # Docker's default seccomp profile denies ("bwrap: No permissions to create new namespace").
+            # The agent only writes its own JSON into workdir; the container is the sandbox.
             '-s',
-            'workspace-write',
+            'danger-full-access',
             '-C',
             str(workdir),
             '-c',
@@ -268,7 +271,7 @@ def agent_command(name: str, target: Path, workdir: Path) -> tuple[list[str], bo
 RUNNER_HINTS = {
     'claude': 'install the claude CLI (curl -fsSL https://claude.ai/install.sh | bash) and mount ~/.claude in Docker',
     'pi': 'npm i -g @earendil-works/pi-coding-agent or set VSUM_PI_BIN to a launcher; KIMI_API_KEY must be exported',
-    'codex': 'npm i -g @openai/codex and mount ~/.codex (auth) in Docker',
+    'codex': 'npm i -g @openai/codex and mount ~/.codex (auth) in Docker; runs with -s danger-full-access (no bwrap)',
 }
 
 

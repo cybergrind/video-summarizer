@@ -311,3 +311,53 @@ def test_running_status_becomes_failed_on_startup(tmp_path: Path):
     assert st['started'] == '2026-08-21T10:00:00+00:00'
     assert st['finished']
     assert json.loads(path.read_text())['state'] == 'failed'
+
+
+def _fake_proc(root: Path, entries: dict[int, tuple[str, int]]) -> None:
+    """/proc look-alike: {pid: (state, ppid)} -> <root>/<pid>/stat (plus non-pid noise)."""
+    (root / 'self').mkdir()
+    (root / 'meminfo').write_text('x')
+    for pid, (state, ppid) in entries.items():
+        (root / str(pid)).mkdir()
+        (root / str(pid) / 'stat').write_text(f'{pid} (git) {state} {ppid} {ppid} {ppid} 0 -1 4227084 186 0 0 0\n')
+
+
+def test_orphan_zombies_lists_only_unowned_dead_children(tmp_path: Path):
+    _fake_proc(tmp_path, {1: ('S', 0), 40: ('Z', 1), 41: ('Z', 1), 42: ('S', 1), 43: ('Z', 7), 44: ('Z', 1)})
+    assert jobs_mod.orphan_zombies(pid=1, keep={44}, proc=tmp_path) == [40, 41]
+    assert jobs_mod.orphan_zombies(pid=7, keep=set(), proc=tmp_path) == [43]
+
+
+def test_reap_orphans_reaps_reparented_grandchild():
+    # A grandchild whose parent exited gets reparented to us only when we are pid 1 (or a subreaper);
+    # become a subreaper so the test sees the same situation as vsum-web running as the container's pid 1.
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        pytest.skip('prctl(PR_SET_CHILD_SUBREAPER) unavailable')
+    try:
+        # the subshell exits in the background while its parent exec's away: nobody waits for it
+        subprocess.run(['sh', '-c', '(exit 3) & exec sleep 0.2'], check=True)
+        _wait(lambda: jobs_mod.orphan_zombies() != [], timeout=5)
+        reaped = jobs_mod.reap_orphans()
+        assert len(reaped) == 1
+        assert jobs_mod.orphan_zombies() == []
+    finally:
+        libc.prctl(36, 0, 0, 0, 0)
+
+
+def test_subprocess_runner_tracks_its_child_while_running(tmp_path: Path, monkeypatch):
+    monkeypatch.setitem(jobs_mod.MODULES, 'curate', 'this')  # harmless stand-in module (exit 0)
+    seen: list[set[int]] = []
+
+    class Spy(subprocess.Popen):
+        def wait(self, timeout=None):
+            seen.append(set(jobs_mod.tracked_children()))
+            return super().wait(timeout)
+
+    monkeypatch.setattr(jobs_mod.subprocess, 'Popen', Spy)
+    jobs_mod.subprocess_runner(tmp_path)('curate', {}, tmp_path / 'j.log')
+    assert len(seen) == 1
+    assert len(seen[0]) == 1  # the child's pid was registered before the wait
+    assert jobs_mod.tracked_children() == set()  # and dropped after it was reaped

@@ -364,6 +364,10 @@ def test_agent_commands():
     assert argv[:2] == ['codex', 'exec']
     assert argv[-1] == '-'
     assert stdin is True
+    # codex's bwrap sandbox needs user namespaces, which Docker's default seccomp profile denies
+    # ("bwrap: No permissions to create new namespace"); the research run only writes its own JSON.
+    assert argv[argv.index('-s') + 1] == 'danger-full-access'
+    assert 'workspace-write' not in argv
     with pytest.raises(ValueError, match='unknown agent'):
         research.agent_command('gemini', Path('t.json'), Path('/w'))
 
