@@ -13,6 +13,9 @@ val QUEUE_COMPARATOR: Comparator<Item> = queueComparator(QueueSort())
 /** Queue order for the chosen sort (see [queueComparator]); the default is the priority order the server intends. */
 fun queueOrder(items: List<Item>, sort: QueueSort = QueueSort()): List<Item> = items.sortedWith(queueComparator(sort))
 
+/** The queue list: skipped rows are hidden unless the "Skipped (N)" chip is on (header counts use the same rule). */
+fun visibleQueue(items: List<Item>, showSkipped: Boolean): List<Item> = if (showSkipped) items else items.filter { !it.skipped }
+
 fun unplayedSeconds(items: List<Item>): Double =
     items.filter { !it.finished && it.duration != null }.sumOf { maxOf(0.0, it.duration!! - it.positionS) }
 

@@ -80,6 +80,7 @@ import dev.vsum.listen.logic.isPlayable
 import dev.vsum.listen.logic.QueueSort
 import dev.vsum.listen.logic.SortMode
 import dev.vsum.listen.logic.unplayedSeconds
+import dev.vsum.listen.logic.visibleQueue
 import dev.vsum.listen.logic.viewsRatio
 import dev.vsum.listen.logic.PlayerState
 import dev.vsum.listen.logic.buttonLabel
@@ -109,15 +110,17 @@ fun ListenUi(vm: ListenViewModel) {
 @Composable
 fun QueueScreen(vm: ListenViewModel) {
     val ordered by vm.orderedQueue.collectAsStateWithLifecycle()
-    val items = ordered.items
+    val allItems = ordered.items
+    val skippedCount = allItems.count { it.skipped }
+    // skipped rows leave the list at once; the "Skipped (N)" chip brings them back (grey, un-skippable)
+    val items = visibleQueue(allItems, vm.showSkipped)
     // After a sort change, jump to the new top once the re-ordered list has composed (a first composition or a sync refresh keeps the position).
     LaunchedEffect(ordered) { if (vm.scrollReset.consume(ordered.sort)) vm.queueListState.scrollToItem(0) }
     val pending by vm.pendingEvents.collectAsStateWithLifecycle()
     val pendingUploads by vm.pendingUploads.collectAsStateWithLifecycle()
     val sort by vm.sort.collectAsStateWithLifecycle()
-    val playable = items.filter { !it.skipped }
+    val playable = visibleQueue(allItems, showSkipped = false)
     val unplayed = formatUnplayed(unplayedSeconds(playable))
-    val skippedCount = items.count { it.skipped }
     val resume = vm.resumeItem()
     Scaffold(topBar = {
         TopAppBar(
@@ -142,16 +145,16 @@ fun QueueScreen(vm: ListenViewModel) {
                     Spacer(Modifier.padding(8.dp))
                     Text(vm.syncStep, style = MaterialTheme.typography.bodySmall)
                 }
-                SortBar(sort) { vm.setSort(it) }
+                SortBar(sort, skippedCount, vm.showSkipped, onShowSkipped = { vm.showSkipped = it }) { vm.setSort(it) }
                 if (resume != null) {
                     Spacer(Modifier.height(8.dp))
                     ContinueCard(resume, vm.controller != null) { vm.playAll() }
                 }
             }
             HorizontalDivider()
-            NowPlayingBar(vm, items)
+            NowPlayingBar(vm, allItems)
             if (items.isEmpty()) {
-                Text("Nothing yet. Press Sync.", Modifier.padding(16.dp), color = MaterialTheme.typography.bodyMedium.color)
+                Text(if (allItems.isEmpty()) "Nothing yet. Press Sync." else "Everything here is skipped.", Modifier.padding(16.dp), color = MaterialTheme.typography.bodyMedium.color)
             }
             val maxViews = items.mapNotNull { it.views }.maxOrNull()
             // pull down = the Sync button (same action, indicator mirrors vm.syncing)
@@ -192,9 +195,9 @@ private fun NowPlayingBar(vm: ListenViewModel, items: List<Item>) {
     HorizontalDivider()
 }
 
-/** Sort control: priority (default) · rating · age · added, each tap-able again to reverse. */
+/** Sort control: priority (default) · rating · age · added, each tap-able again to reverse; then the "Skipped (N)" chip. */
 @Composable
-private fun SortBar(sort: QueueSort, onChange: (QueueSort) -> Unit) {
+private fun SortBar(sort: QueueSort, skippedCount: Int, showSkipped: Boolean, onShowSkipped: (Boolean) -> Unit, onChange: (QueueSort) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("Sort:", style = MaterialTheme.typography.labelSmall)
         SortMode.entries.forEach { mode ->
@@ -209,6 +212,13 @@ private fun SortBar(sort: QueueSort, onChange: (QueueSort) -> Unit) {
                     style = MaterialTheme.typography.labelSmall, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
                 )
             }
+        }
+        if (skippedCount > 0 || showSkipped) {
+            Spacer(Modifier.weight(1f))
+            FilterChip(
+                selected = showSkipped, onClick = { onShowSkipped(!showSkipped) },
+                label = { Text("Skipped ($skippedCount)", style = MaterialTheme.typography.labelSmall) },
+            )
         }
     }
 }

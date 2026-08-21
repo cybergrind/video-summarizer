@@ -94,6 +94,8 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
     val orderedQueue = db.items().observe().combine(sort) { list, s -> OrderedQueue(s, queueOrder(list, s)) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, OrderedQueue(sort.value, emptyList()))
     val items = orderedQueue.map { it.items }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    /** "Skipped (N)" chip on the queue: reveal skipped rows (grey, with the un-skip toggle); off by default, not persisted. */
+    var showSkipped by mutableStateOf(false)
     /** Armed by [setSort]; QueueScreen scrolls to the top once the list for the new sort has composed (see [SortScrollReset]). */
     val scrollReset = SortScrollReset()
     val pendingEvents = db.events().observePending().stateIn(viewModelScope, SharingStarted.Eagerly, 0)
