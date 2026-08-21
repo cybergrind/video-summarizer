@@ -31,6 +31,8 @@ data class Item(
     val sortKey: Int = 0,
     val views: Long? = null,
     val published: String? = null,
+    /** full ISO-8601 publication instant (v10); preferred over [published] for the age label and the AGE sort. */
+    val publishedAt: String? = null,
     /** curator priority (lower first), null = unranked (sorted last). */
     val priority: Int? = null,
     /** excluded from the playlist; set by the user (skip event queued) or pre-set by verdict == "skip". */

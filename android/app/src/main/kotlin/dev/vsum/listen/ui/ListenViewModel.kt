@@ -52,6 +52,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -74,12 +75,18 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
     val settings = listenApp.settings
     private val store = RoomSyncStore(db)
 
+    /** Scroll position of the queue list, kept across screen changes and sync refreshes (rows are keyed by id). */
+    val queueListState = LazyListState()
     /** The queue's sort control; persisted, applied to the list, the playlist and the Continue card alike. */
     val sort = MutableStateFlow(QueueSort.parse(settings.queueSort))
     /** Sorted by [queueOrder] for the current [sort] (the DAO orders by the default; sorting here keeps the rule in one place). */
-    val items = db.items().observe().combine(sort) { list, s -> queueOrder(list, s) }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
-    /** Scroll position of the queue list, kept across screen changes and sync refreshes (rows are keyed by id). */
-    val queueListState = LazyListState()
+    val items = db.items().observe().combine(sort) { list, s -> queueOrder(list, s) }
+        // A sort change must show the new top: LazyColumn otherwise keeps the previously-top row anchored
+        // across the reorder and the list looks unchanged. Done here, on the emission itself, so it cannot
+        // race the relayout (scrollToItem forgets the anchored key).
+        .onEach { if (scrollToTopOnNextOrder) { scrollToTopOnNextOrder = false; queueListState.scrollToItem(0) } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    private var scrollToTopOnNextOrder = false
     val pendingEvents = db.events().observePending().stateIn(viewModelScope, SharingStarted.Eagerly, 0)
     val pendingUploads = db.uploads().observePending().stateIn(viewModelScope, SharingStarted.Eagerly, 0)
     val uploads = db.uploads().observe().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -188,6 +195,7 @@ class ListenViewModel(app: Application) : AndroidViewModel(app) {
     fun setSort(s: QueueSort) {
         sort.value = s
         settings.queueSort = s.key
+        scrollToTopOnNextOrder = true  // see `items`
         refreshPlaylist()
     }
 

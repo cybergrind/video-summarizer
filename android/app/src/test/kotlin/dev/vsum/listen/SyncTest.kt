@@ -379,6 +379,16 @@ class SyncTest {
     }
 
     @Test
+    fun mergeTakesTheServerRatingUnlessRatedLocally() {
+        val withRating = manifest("a", "b").replace("\"notes\":[]", "\"notes\":[],\"rating\":7")
+        val local = listOf(item("a").copy(rating = 3))
+        val merged = mergeManifest(local, parseManifest(withRating)).associateBy { it.id }
+        assertEquals(3, merged["a"]!!.rating)   // the phone's own rating is the newest
+        assertEquals(7, merged["b"]!!.rating)   // a reinstalled / second phone sees ratings given elsewhere
+        assertNull(mergeManifest(emptyList(), parseManifest(manifest("c"))).single().rating)  // old server: no field
+    }
+
+    @Test
     fun mergeCarriesExplainabilityFieldsAndToleratesTheirAbsence() = runBlocking {
         val withFields = manifest("a").replace("\"notes\":[]", "\"notes\":[],\"reason_tags\":[\"ask:rust\",\"fresh\"],\"assess_tags\":[\"overlap\"],\"overlaps\":[\"[[videos/b]]\"],\"links\":[\"asks/2026-08-20-rust\"]")
         val merged = mergeManifest(emptyList(), parseManifest(withFields)).single()

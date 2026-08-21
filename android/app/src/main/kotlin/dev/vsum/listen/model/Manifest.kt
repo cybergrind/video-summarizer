@@ -22,8 +22,12 @@ data class ManifestItem(
     val notes: List<String> = emptyList(),
     /** YouTube view count, null if unknown. */
     val views: Long? = null,
+    /** the effective rating from any device (server fold), null when never rated or on old servers. */
+    val rating: Int? = null,
     /** upload date YYYYMMDD, null if unknown. */
     val published: String? = null,
+    /** full publication instant (ISO-8601, UTC) when the server knows it; null on old servers or day-only data. */
+    @SerialName("published_at") val publishedAt: String? = null,
     /** effective curator priority, lower = more important; null when the curator has not ranked the item. */
     val priority: Int? = null,
     /** false while the server has only transcribed/assessed the item; summary_url/transcript_url may 404 then. Absent = true (old servers). */

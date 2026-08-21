@@ -1,6 +1,7 @@
 package dev.vsum.listen.logic
 
 import dev.vsum.listen.data.Item
+import java.time.Instant
 
 enum class SortMode { PRIORITY, RATING, AGE }
 
@@ -30,6 +31,6 @@ fun queueComparator(sort: QueueSort): Comparator<Item> = when (sort.mode) {
     SortMode.PRIORITY -> priorityComparator(sort.reversed)
     // highest rating first (reverse: lowest first), unrated last either way; ties in priority order
     SortMode.RATING -> compareBy<Item, Int?>(primary(!sort.reversed)) { it.rating }.then(priorityComparator(false))
-    // newest upload first (reverse: oldest first), unknown date last either way
-    SortMode.AGE -> compareBy<Item, String?>(primary(!sort.reversed)) { it.published }.then(priorityComparator(false))
+    // newest first (reverse: oldest first) by the full instant when known, else the upload day at 00:00 UTC; unknown last either way
+    SortMode.AGE -> compareBy<Item, Instant?>(primary(!sort.reversed)) { publishedInstant(it.published, it.publishedAt) }.then(priorityComparator(false))
 }

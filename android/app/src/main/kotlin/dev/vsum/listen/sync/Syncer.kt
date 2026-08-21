@@ -42,9 +42,9 @@ fun mergeManifest(local: List<Item>, manifest: List<ManifestItem>): List<Item> {
             audioPath = old?.audioPath, transcriptPath = old?.transcriptPath, summaryPath = old?.summaryPath,
             positionS = if (old != null && old.positionS > 0) old.positionS else m.positionS,
             positionDirty = old?.positionDirty ?: false,
-            finished = old?.finished ?: false, rating = old?.rating,
+            finished = old?.finished ?: false, rating = old?.rating ?: m.rating,  // local first: it is the newest
             notes = m.notes.joinToString("\n"), sortKey = index,
-            views = m.views, published = m.published, priority = m.priority,
+            views = m.views, published = m.published, publishedAt = m.publishedAt, priority = m.priority,
             // verdict "skip" pre-marks a row; a user's later un-skip survives re-syncs that repeat the same verdict
             skipped = when {
                 old == null -> m.verdict == VERDICT_SKIP

@@ -246,7 +246,7 @@ private fun QueueRow(item: Item, all: List<Item>, maxViews: Long?, ads: String?,
                 else -> "not downloaded"
             }
             Text(
-                listOfNotNull(item.channel, ageLabel(item.published), item.duration?.let { formatClock(it) }, status, ads)
+                listOfNotNull(item.channel, ageLabel(item.published, item.publishedAt), item.duration?.let { formatClock(it) }, status, ads)
                     .joinToString("  ·  "),
                 style = MaterialTheme.typography.bodySmall,
             )
@@ -340,7 +340,7 @@ fun PlayerScreen(vm: ListenViewModel, openedId: String) {
         ) {
             Text(item.title, style = MaterialTheme.typography.titleMedium)
             Text(
-                listOfNotNull(item.channel ?: item.run, ageLabel(item.published), formatCompact(item.views)?.let { "$it views" })
+                listOfNotNull(item.channel ?: item.run, ageLabel(item.published, item.publishedAt), formatCompact(item.views)?.let { "$it views" })
                     .joinToString("  ·  "),
                 style = MaterialTheme.typography.bodySmall,
             )

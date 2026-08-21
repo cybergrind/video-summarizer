@@ -27,7 +27,7 @@ segments (SponsorBlock / LLM marks from the manifest) while playing.
 cd android
 echo "sdk.dir=$HOME/Android/Sdk" > local.properties        # not committed
 export JAVA_HOME=/opt/android-studio/jbr
-./gradlew :app:testDebugUnitTest     # 139 JVM tests (manifest parsing, events, queue/playlist/resume, play decision, sort modes, skip events, age label, retirement fold + prune,
+./gradlew :app:testDebugUnitTest     # 144 JVM tests (manifest parsing, events, queue/playlist/resume, play decision, sort modes, skip events, age label + published_at, retirement fold + prune,
                                      #  sync with MockWebServer, feedback events/tags/dispute, voice-note upload state machine + multipart, ask status /
                                      #  read-back / reopen, explainability parse/merge/evidence, rating debounce, pause/resume around recording, audio asks,
                                      #  ad segments: parse/persist/merge + SkipPolicy + caption)
@@ -52,11 +52,13 @@ adb logcat -s vsum.Sync vsum.Playback vsum.Skip
 Verified on a Pixel 9 Pro (2026-08-20): sync of 5 items, `downloaded` events in `out/feedback/events.jsonl`,
 background playback with the screen locked, position restored after `am force-stop`.
 Screenshots live in `docs/` (kept out of git — they show a real personal queue).
-Room schema is at version 9 (v4 adds `skipped`, `summarized`, `verdict`, `rankerPriority`, `reason`, `assessReason`; v5 adds
+Room schema is at version 10 (v4 adds `skipped`, `summarized`, `verdict`, `rankerPriority`, `reason`, `assessReason`; v5 adds
 `items.tags` / `items.disputed`, rebuilds `events` with a nullable `video` and `positionS` / `tag` / `verdict` / `ask` columns, and
 adds the `audio_uploads` and `remote_events` tables; v6 adds `items.reasonTags` / `assessTags` / `overlaps` / `links`, each a JSON
 array of strings, default `[]`; v7 rebuilds `audio_uploads` with a nullable `video` and a `kind` column, default `'note'`; v8 adds `remote_events.device`;
-v9 adds `items.segments`, a JSON array of segment objects, default `[]`). All migrations are hand-written SQL in `data/Db.kt`.
+v9 adds `items.segments`, a JSON array of segment objects, default `[]`; v10 adds `items.publishedAt`, the manifest's `published_at`
+ISO instant, nullable — `logic/Age.kt` and the AGE sort prefer it over the day-only `published`, which anchored ages at 00:00 UTC).
+All migrations are hand-written SQL in `data/Db.kt`.
 
 Permissions: `INTERNET`, foreground-service / notification ones for playback, and `RECORD_AUDIO`. The mic permission is
 requested from `MainActivity` (a `registerForActivityResult` launcher; a launcher created inside the bottom sheet's

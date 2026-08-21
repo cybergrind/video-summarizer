@@ -151,7 +151,16 @@ val MIGRATION_8_9 = object : Migration(8, 9) {
     }
 }
 
-@Database(entities = [Item::class, Event::class, AudioUpload::class, RemoteEvent::class], version = 9, exportSchema = false)
+/** v10: full publication instant per item (ISO-8601 string, nullable); the day-only `published` stays for old servers. */
+const val ITEMS_V10_SQL = "ALTER TABLE items ADD COLUMN publishedAt TEXT"
+
+val MIGRATION_9_10 = object : Migration(9, 10) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(ITEMS_V10_SQL)
+    }
+}
+
+@Database(entities = [Item::class, Event::class, AudioUpload::class, RemoteEvent::class], version = 10, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun items(): ItemDao
     abstract fun events(): EventDao
@@ -161,7 +170,7 @@ abstract class AppDatabase : RoomDatabase() {
     companion object {
         fun open(context: Context): AppDatabase =
             Room.databaseBuilder(context, AppDatabase::class.java, "listen.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9).build()
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10).build()
     }
 }
 

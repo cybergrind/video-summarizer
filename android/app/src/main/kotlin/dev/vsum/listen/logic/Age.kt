@@ -3,6 +3,7 @@ package dev.vsum.listen.logic
 import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
+import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import java.time.format.DateTimeParseException
 
@@ -21,12 +22,33 @@ fun publishedInstant(yyyymmdd: String?): Instant? {
     }
 }
 
+/** An ISO-8601 instant (`2026-08-19T17:45:00Z` or with an offset) as an Instant; null for null/garbage. */
+fun isoInstant(iso: String?): Instant? {
+    if (iso.isNullOrBlank()) return null
+    return try {
+        OffsetDateTime.parse(iso).toInstant()
+    } catch (e: DateTimeParseException) {
+        try {
+            Instant.parse(iso)
+        } catch (e2: DateTimeParseException) {
+            null
+        }
+    }
+}
+
+/**
+ * The best publication instant: the server's full [publishedAt] (v10 manifest `published_at`) when it parses,
+ * else the day-only [published] at 00:00 UTC (up to 24 h too old), else null.
+ */
+fun publishedInstant(published: String?, publishedAt: String?): Instant? = isoInstant(publishedAt) ?: publishedInstant(published)
+
 /**
  * "just now" / "Nm ago" (< 1 h), "Nh ago" (< 24 h), "Nd ago" (< 14 d), "Nw ago" (< 8 weeks),
- * "Nmo ago" (< 12 months of 30 days), "Ny ago". Null when [published] is absent or not a valid YYYYMMDD.
+ * "Nmo ago" (< 12 months of 30 days), "Ny ago". Null when neither [publishedAt] (ISO instant) nor
+ * [published] (YYYYMMDD) is usable.
  */
-fun ageLabel(published: String?, now: Instant = Instant.now()): String? {
-    val then = publishedInstant(published) ?: return null
+fun ageLabel(published: String?, publishedAt: String? = null, now: Instant = Instant.now()): String? {
+    val then = publishedInstant(published, publishedAt) ?: return null
     val d = Duration.between(then, now).let { if (it.isNegative) Duration.ZERO else it }
     val minutes = d.toMinutes()
     val hours = d.toHours()
