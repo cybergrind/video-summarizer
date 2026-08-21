@@ -247,6 +247,46 @@ def test_run_question_all_agents_failing_writes_note_without_ask_done(tmp_path: 
     assert load_events(out_root) == []
 
 
+def test_missing_runners_warns_and_lands_in_sidecar(tmp_path: Path, monkeypatch, caplog):
+    monkeypatch.setattr(research.shutil, 'which', lambda exe: '/usr/bin/claude' if exe == 'claude' else None)
+    monkeypatch.delenv('VSUM_PI_BIN', raising=False)
+    monkeypatch.setenv('KIMI_API_KEY', 'x')
+    with caplog.at_level('WARNING', logger='video_summarizer.research'):
+        assert research.missing_runners(['claude', 'pi', 'codex', 'unknown']) == ['pi', 'codex']
+    msgs = [r.getMessage() for r in caplog.records]
+    assert len(msgs) == 2
+    assert "agent pi: runner 'pi' not found" in msgs[0]
+    assert 'VSUM_PI_BIN' in msgs[0]
+    assert "agent codex: runner 'codex' not found" in msgs[1]
+    assert '~/.codex' in msgs[1]
+
+    out_root = tmp_path / 'out'
+    _vault(out_root)
+    q = Question('topic', 'x', 'anything')
+    note = research.run_question(
+        out_root, q, ['claude', 'codex'], {'claude': _fake_runner(), 'codex': _fake_runner(fail=True)}, today=TODAY
+    )
+    side = json.loads(note.with_suffix('.json').read_text())
+    assert side['runners_missing'] == ['codex']
+
+
+def test_missing_runners_warns_when_kimi_key_unset(monkeypatch, caplog):
+    monkeypatch.setattr(research.shutil, 'which', lambda exe: '/usr/bin/' + exe)
+    monkeypatch.delenv('KIMI_API_KEY', raising=False)
+    with caplog.at_level('WARNING', logger='video_summarizer.research'):
+        assert research.missing_runners(['pi']) == []
+    assert 'KIMI_API_KEY is not set' in caplog.text
+
+
+def test_configured_agents_from_env(monkeypatch):
+    monkeypatch.delenv(research.AGENTS_ENV, raising=False)
+    assert research.configured_agents() == ['claude', 'pi', 'codex']
+    monkeypatch.setenv(research.AGENTS_ENV, ' claude, pi ,')
+    assert research.configured_agents() == ['claude', 'pi']
+    monkeypatch.setenv(research.AGENTS_ENV, '')
+    assert research.configured_agents() == ['claude', 'pi', 'codex']
+
+
 def test_merge_results_orders_by_agreement_then_confidence():
     c = lambda url, conf: {'url': url, 'title': 't', 'why': 'w', 'evidence_urls': [], 'confidence': conf}  # noqa: E731
     results = [

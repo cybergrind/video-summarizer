@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -39,6 +40,7 @@ log = logging.getLogger(__name__)
 PROMPTS = Path(__file__).parent / 'research_prompts'
 RESEARCH_DIR = 'research'
 DEFAULT_AGENTS = ('claude', 'pi', 'codex')
+AGENTS_ENV = 'VSUM_RESEARCH_AGENTS'  # comma-separated default for --agents (e.g. set per deployment in compose)
 DEFAULT_TIMEOUT = 900
 MAX_CANDIDATES = 8
 MAX_EXPOSURE_IDS = 400
@@ -263,6 +265,32 @@ def agent_command(name: str, target: Path, workdir: Path) -> tuple[list[str], bo
     raise ValueError(f'unknown agent {name!r} (known: {", ".join(DEFAULT_AGENTS)})')
 
 
+RUNNER_HINTS = {
+    'claude': 'install the claude CLI (curl -fsSL https://claude.ai/install.sh | bash) and mount ~/.claude in Docker',
+    'pi': 'npm i -g @earendil-works/pi-coding-agent or set VSUM_PI_BIN to a launcher; KIMI_API_KEY must be exported',
+    'codex': 'npm i -g @openai/codex and mount ~/.codex (auth) in Docker',
+}
+
+
+def missing_runners(agents: list[str]) -> list[str]:
+    """Requested agents whose CLI binary is not on PATH. One WARNING per missing runner, with the fix hint,
+    so a multi-agent run silently degrading to fewer agents is visible in the job log."""
+    missing = []
+    for name in agents:
+        try:
+            exe = agent_command(name, Path('x.json'), Path('.'))[0][0]
+        except ValueError:
+            continue
+        if shutil.which(exe) is None:
+            log.warning(
+                'agent %s: runner %r not found on PATH, it will fail (%s)', name, exe, RUNNER_HINTS.get(name, '')
+            )
+            missing.append(name)
+        elif name == 'pi' and not os.environ.get('KIMI_API_KEY'):
+            log.warning('agent pi: KIMI_API_KEY is not set (export it, e.g. via .envrc or the compose environment)')
+    return missing
+
+
 def parse_output(text: str) -> list[dict]:
     """The agent's JSON object (tolerating prose/code fences around it) -> validated candidate dicts."""
     text = text.strip()
@@ -459,6 +487,7 @@ def run_question(
     work = rdir / f'.{stem}'
     work.mkdir(exist_ok=True)
     exposure = exposure if exposure is not None else exposure_ids(out_root)
+    runners_missing = missing_runners(agents)
 
     def one(name: str) -> AgentResult:
         target = work / f'{name}.json'
@@ -478,6 +507,7 @@ def run_question(
                 'reason': f'ask:{q.slug}' if q.ask_id else None,
                 'candidates': merged,
                 'agents': {r.name: {'ok': r.ok, 'seconds': round(r.seconds, 1), 'error': r.error} for r in results},
+                'runners_missing': runners_missing,
             },
             ensure_ascii=False,
             indent=1,
@@ -500,6 +530,12 @@ def run_question(
         )
     log.info('wrote %s (%d candidates, %d agreed)', note, len(merged), sum(len(r['agents']) >= 2 for r in merged))
     return note
+
+
+def configured_agents() -> list[str]:
+    """Default agent set: VSUM_RESEARCH_AGENTS (comma-separated) when set, else every known agent."""
+    raw = os.environ.get(AGENTS_ENV, '')
+    return [a.strip() for a in raw.split(',') if a.strip()] or list(DEFAULT_AGENTS)
 
 
 def default_runners(timeout: float = DEFAULT_TIMEOUT) -> dict[str, Runner]:
@@ -539,7 +575,9 @@ def _main(argv: list[str] | None = None) -> int:
     sub.add_parser('questions', help='list the questions a run would research', parents=[common])
     p_run = sub.add_parser('run', help='research the first N questions with the given agents', parents=[common])
     p_run.add_argument('--questions', type=int, default=3)
-    p_run.add_argument('--agents', default=','.join(DEFAULT_AGENTS))
+    p_run.add_argument(
+        '--agents', default=','.join(configured_agents()), help=f'comma-separated (default: ${AGENTS_ENV} or all)'
+    )
     p_run.add_argument('--timeout', type=float, default=DEFAULT_TIMEOUT, help='per-agent seconds')
     args = ap.parse_args(argv)
     args.out = getattr(args, 'out', Path('out'))

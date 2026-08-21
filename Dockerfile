@@ -5,9 +5,13 @@ FROM ghcr.io/astral-sh/uv:python3.14-bookworm-slim
 
 ARG UID=1000
 ARG GID=1000
+# Research agents (research.py) shell out to these CLIs; pinned to what the host runs.
+ARG NODE_VERSION=24.19.0
+ARG CODEX_VERSION=0.148.0
+ARG PI_VERSION=0.84.2
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates unzip git \
+    && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates unzip git bubblewrap \
     && rm -rf /var/lib/apt/lists/*
 
 # yt-dlp needs a JS runtime for YouTube's challenge (--remote-components ejs:github).
@@ -26,7 +30,7 @@ ENV HOME=/home/app \
 
 # Pre-create mount points so bind mounts don't end up root-owned.
 RUN mkdir -p /opt/venv /app /home/app/.cache/uv /home/app/.cache/yt-dlp /home/app/.cache/huggingface \
-        /home/app/.config /home/app/.claude \
+        /home/app/.config /home/app/.claude /home/app/.codex \
     && chown -R app:app /opt/venv /app /home/app
 
 USER app
@@ -34,6 +38,13 @@ WORKDIR /app
 
 # Default summarizer is headless `claude -p`; auth comes from the mounted ~/.claude.
 RUN curl -fsSL https://claude.ai/install.sh | bash
+
+# Research runners: Node (official tarball, user prefix ~/.local) + the codex and pi CLIs.
+# codex auth comes from the mounted ~/.codex; pi needs KIMI_API_KEY from the environment.
+RUN curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz" \
+        | tar -xz -C /home/app/.local --strip-components=1 --exclude='*/share/doc' --exclude='*/include' \
+    && npm install -g --no-fund --no-audit "@openai/codex@${CODEX_VERSION}" "@earendil-works/pi-coding-agent@${PI_VERSION}" \
+    && npm cache clean --force
 
 COPY --chown=app:app pyproject.toml uv.lock README.md ./
 COPY --chown=app:app video_summarizer ./video_summarizer

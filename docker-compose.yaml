@@ -10,6 +10,9 @@ services:
       - ${WHISPER_MODEL:-large-v3-turbo}
       - --whisper-device
       - ${WHISPER_DEVICE:-cuda}
+      # Curate on a schedule so the queue is fresh without a terminal (see README "Jobs").
+      - --curate-every
+      - ${CURATE_EVERY:-4}
     # GPU: the nvidia runtime + NVIDIA_VISIBLE_DEVICES is used instead of
     # `deploy.resources.reservations.devices` / `--gpus` — on this host those go
     # through a CDI spec and CUDA init fails (cuInit → 999); the runtime's live
@@ -21,6 +24,12 @@ services:
       # Brave's cookies are encrypted with a key in the GNOME keyring; yt-dlp
       # fetches it over the host's session D-Bus (must be unlocked).
       DBUS_SESSION_BUS_ADDRESS: unix:path=/run/user/1000/bus
+      # Research agent `pi` (Kimi K3): resolved from the shell env at `docker compose up`
+      # time (direnv loads it from the gitignored .envrc). Empty when unset.
+      KIMI_API_KEY: ${KIMI_API_KEY:-}
+      # Research runners enabled here = the ones smoke-tested end-to-end inside the image
+      # (claude via ~/.claude, pi via KIMI_API_KEY, codex via ~/.codex).
+      VSUM_RESEARCH_AGENTS: ${VSUM_RESEARCH_AGENTS:-claude,pi,codex}
     volumes:
       - .:/app
       - ~/.config/BraveSoftware/Brave-Browser:/home/app/.config/BraveSoftware/Brave-Browser:ro
@@ -33,6 +42,8 @@ services:
       # claude CLI auth/config.
       - ~/.claude:/home/app/.claude
       - ~/.claude.json:/home/app/.claude.json
+      # codex CLI auth/config (rw: codex refreshes its login tokens and keeps logs there).
+      - ~/.codex:/home/app/.codex
     labels:
       traefik.enable: 'true'
       traefik.http.routers.video.rule: Host(`video.lan`)
