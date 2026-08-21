@@ -190,7 +190,7 @@ API: `GET /api/nav` (the tree), `GET /api/ls?path=` (safe file listing),
 (delete/retry act only on real video directories — `feedback/`, `kb/`, `agents/`,
 `eval/` and anything without `meta.json`/`summary.html` answer 404),
 `GET /api/manifest` + `GET/POST /api/feedback/events` + `POST /api/feedback/audio`
-(phone sync, see **Feedback** below), `GET /api/jobs` + `POST /api/jobs/{curate|research}`
+(phone sync, see **Feedback** below), `GET /api/jobs` + `POST`/`DELETE /api/jobs/{curate|research}`
 (background jobs, see **Jobs** below).
 Files are served read-only under `/out/`.
 
@@ -204,6 +204,7 @@ fresh without a terminal:
 /usr/bin/curl -X POST http://video.lan/api/jobs/curate -H 'content-type: application/json' -d '{"hours": 2}'
 /usr/bin/curl -X POST http://video.lan/api/jobs/research                    # research open asks (vsum-research run)
 /usr/bin/curl http://video.lan/api/jobs                                     # status of both
+/usr/bin/curl -X DELETE http://video.lan/api/jobs/curate                    # cancel the running curate (kills its process group; 404 when idle)
 ```
 
 - `POST /api/jobs/{kind}` answers `202` with the job status: `{"kind", "state":
@@ -526,8 +527,17 @@ downloads anything.
 [Traefik](https://traefik.io/) as `http://video.lan/`:
 
 ```bash
-docker compose up -d --build
+make deploy     # build (old container keeps serving) -> job guard -> up -d in place -> verify -> rollback on failure
+make restart    # code-only changes (the repo is bind-mounted): job guard -> docker compose restart -> verify
+make status     # container, image git.rev label, host HEAD, one line per job (read-only)
+make stop-job KIND=curate   # DELETE /api/jobs/curate: kill the running job's process group
 ```
+
+Rules (see `AGENTS.md`): never `docker compose down/stop/rm` this service (a
+job may be running and `restart: always` is what keeps it up); `deploy` and
+`restart` abort while a job is `running` unless `FORCE=1`; a rebuild is only
+needed for `Dockerfile` / `pyproject.toml` / `uv.lock` changes. `IMAGE_TAG=prev
+docker compose up -d` rolls back to the image tagged before the last deploy.
 
 - Runs as **uid/gid 1000**, so everything it writes (`out/`, caches) keeps your
   ownership. The repo is bind-mounted at `/app`, so code edits are live and

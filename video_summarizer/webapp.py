@@ -507,6 +507,15 @@ def create_app(
         opts = {k: v for k, v in (req.model_dump() if req else {}).items() if v is not None}
         return jobs.submit(kind, opts)
 
+    @app.delete('/api/jobs/{kind}')
+    def delete_job(kind: str) -> dict:
+        if kind not in JOB_KINDS:
+            raise HTTPException(status_code=404, detail=f'unknown job kind; one of {", ".join(JOB_KINDS)}')
+        try:
+            return jobs.cancel(kind)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.get('/api/feedback/events')
     def get_events(video: str | None = None) -> list[dict]:
         events = load_events(out_root)

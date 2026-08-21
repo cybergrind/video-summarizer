@@ -1,7 +1,11 @@
 services:
   video-summarizer:
-    build: .
-    image: video-summarizer
+    build:
+      context: .
+      args:
+        GIT_REV: ${GIT_REV:-unknown}
+    # IMAGE_TAG=prev rolls back to the image tagged by scripts/deploy.sh before the last build.
+    image: video-summarizer:${IMAGE_TAG:-latest}
     user: '1000:1000'
     restart: always
     init: true  # reap zombies left by killed job process groups (see jobs.py)

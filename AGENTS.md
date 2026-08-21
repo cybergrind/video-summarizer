@@ -110,6 +110,28 @@ tests/               # pytest (test_claims, test_download, test_evaluate, test_f
   `uv run pre-commit run --all-files`; Android: `JAVA_HOME=/opt/android-studio/jbr
   ./gradlew :app:testDebugUnitTest` in `android/`.
 
+## Deploy & container rules
+
+The `video-summarizer` compose service is `restart: always` with the repo
+bind-mounted at `/app`; a curate/research job may be running inside it at any
+time. An agent once ran `docker compose down && build && up -d` in one call,
+was killed between `down` and `up`, and the service stayed down — hence:
+
+- **Never** `docker compose down` / `rm` / `stop` on this service.
+- Deploy only via **`make deploy`** (`scripts/deploy.sh`: build first while the
+  old container serves, tag the current image `video-summarizer:prev`, job
+  guard, `up -d` recreate in place, health + `git.rev` verify, rollback to
+  `prev` on failure). Code-only changes (Python/UI, bind-mounted) need only
+  **`make restart`**; a rebuild is needed only for `Dockerfile`, `pyproject.toml`
+  or `uv.lock` changes.
+- Both refuse to proceed while a job is `running` — cancel it with
+  **`make stop-job KIND=curate|research|reconcile`** (`DELETE /api/jobs/<kind>`)
+  or pass `FORCE=1`. Check **`make status`** (read-only) before any `up -d`.
+- Never chain `down`/`build`/`up` in one Bash call; each step is its own command.
+- The orchestrator must never `TaskStop` an agent mid-deploy — wait for it to return.
+- `rtk` rewrites `docker ps -q`; use `docker ps --format '{{.ID}}'` (the
+  scripts use `docker compose ps -q`, which is not rewritten).
+
 ## How agents invoke the tool
 
 See `README.md` for full usage. Quick reference:

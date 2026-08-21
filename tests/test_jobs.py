@@ -361,3 +361,42 @@ def test_subprocess_runner_tracks_its_child_while_running(tmp_path: Path, monkey
     assert len(seen) == 1
     assert len(seen[0]) == 1  # the child's pid was registered before the wait
     assert jobs_mod.tracked_children() == set()  # and dropped after it was reaped
+
+
+def test_cancel_kills_running_subprocess_group_and_marks_cancelled(tmp_path: Path, monkeypatch):
+    # The job is a shell that spawns a grandchild: both must die with the process group.
+    pidfile = tmp_path / 'grandchild.pid'
+    monkeypatch.setattr(
+        jobs_mod,
+        'command',
+        lambda kind, opts, out_root: ['sh', '-c', f'sleep 60 & echo $! > {pidfile}; wait'],
+    )
+    jobs = Jobs(tmp_path)
+    with pytest.raises(LookupError):
+        jobs.cancel('curate')  # nothing running
+    jobs.submit('curate', {'hours': 1})
+    _wait(lambda: pidfile.is_file() and pidfile.read_text().strip() != '')
+    grandchild = int(pidfile.read_text())
+    assert jobs_mod.pid_alive(grandchild)
+    status = jobs.cancel('curate')
+    assert status['state'] == 'failed'
+    jobs.wait(3)
+    status = jobs.status()['curate']
+    assert status['state'] == 'failed'
+    assert status['error'] == 'cancelled'
+    assert json.loads((tmp_path / 'jobs' / 'curate.json').read_text())['error'] == 'cancelled'
+    _wait(lambda: not jobs_mod.pid_alive(grandchild))
+    with pytest.raises(LookupError):
+        jobs.cancel('curate')
+
+
+def test_cancel_drops_queued_follow_up(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(jobs_mod, 'command', lambda kind, opts, out_root: ['sleep', '60'])
+    jobs = Jobs(tmp_path)
+    jobs.submit('research')
+    _wait(lambda: jobs.status()['research']['state'] == 'running')
+    assert jobs.submit('research')['queued'] is True
+    jobs.cancel('research')
+    jobs.wait(3)
+    status = jobs.status()['research']
+    assert (status['state'], status['error'], status['queued']) == ('failed', 'cancelled', False)

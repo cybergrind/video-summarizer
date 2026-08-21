@@ -1332,3 +1332,29 @@ def test_manifest_drops_item_once_skip_event_is_pushed_and_state_is_retired(out_
     assert st.retired
     assert st.status == 'skip'
     assert st.exposure == 'skipped'
+
+
+def test_delete_job_cancels_running_and_404s_otherwise(out_root: Path, monkeypatch):
+    import threading
+
+    from video_summarizer import jobs as jobs_mod
+    from video_summarizer.jobs import Jobs
+
+    monkeypatch.setattr(jobs_mod, 'command', lambda kind, opts, out_root: ['sleep', '60'])
+    jobs = Jobs(out_root, runner=jobs_mod.subprocess_runner(out_root))
+    app = create_app(out_root, on_events=lambda: None, jobs=jobs)
+    client = TestClient(app)
+    assert client.delete('/api/jobs/curate').status_code == 404
+    assert client.delete('/api/jobs/nope').status_code == 404
+    assert client.post('/api/jobs/curate').status_code == 202
+    for _ in range(300):
+        if client.get('/api/jobs').json()['curate']['state'] == 'running':
+            break
+        threading.Event().wait(0.01)
+    resp = client.delete('/api/jobs/curate')
+    assert resp.status_code == 200, resp.text
+    assert resp.json()['kind'] == 'curate'
+    jobs.wait(3)
+    status = client.get('/api/jobs').json()['curate']
+    assert (status['state'], status['error']) == ('failed', 'cancelled')
+    assert client.delete('/api/jobs/curate').status_code == 404

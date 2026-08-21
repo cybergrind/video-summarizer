@@ -12,6 +12,8 @@ carries `{"pid","host","started"}` of the holder (for `status()['stale']` and hu
 truncated on release but never deleted. Subprocesses run in their own session and are killed
 (process group: SIGTERM, 5 s, SIGKILL) after MAX_AGE[kind] seconds. A `running` status found on
 disk at startup belongs to a dead server and is rewritten to `failed` ("server restarted").
+`Jobs.cancel(kind)` (DELETE /api/jobs/<kind>) kills the running job's process group the same way
+and records the run as `failed` / "cancelled", dropping any queued follow-up.
 
 In the container the server is pid 1, so grandchildren the job CLIs leave behind (the research
 agents spawn `git`/`sh` and exit without waiting for them) are reparented to it and would stay
@@ -134,6 +136,7 @@ def subprocess_runner(out_root: Path) -> Runner:
                 cmd, stdout=fh, stderr=subprocess.STDOUT, env=env, stdin=subprocess.DEVNULL, start_new_session=True
             )
             _children.add(proc.pid)
+            _procs[kind] = proc
             try:
                 code = proc.wait(timeout=max_age)
             except subprocess.TimeoutExpired:
@@ -142,6 +145,7 @@ def subprocess_runner(out_root: Path) -> Runner:
                 raise RuntimeError(f'{kind} timed out after {max_age:g} s; see {log_path}') from None
             finally:
                 _children.discard(proc.pid)
+                _procs.pop(kind, None)
         if code != 0:
             raise RuntimeError(f'{kind} failed (exit {code}); see {log_path}')
 
@@ -161,6 +165,18 @@ def _kill_group(proc: subprocess.Popen) -> None:
 
 
 _children: set[int] = set()  # pids of live job subprocesses (owned by a Popen; never reaped by the reaper)
+_procs: dict[str, subprocess.Popen] = {}  # kind -> its live subprocess (for cancel)
+
+
+def terminate(kind: str) -> bool:
+    """Kill the process group of `kind`'s live subprocess (SIGTERM, grace, SIGKILL); False when none."""
+    proc = _procs.get(kind)
+    if proc is None:
+        return False
+    _kill_group(proc)
+    return True
+
+
 PROC = Path('/proc')
 REAP_EVERY_S = 30.0
 
@@ -291,6 +307,7 @@ class Jobs:
         self._lock = threading.Lock()
         self._threads: dict[str, threading.Thread] = {}
         self._queued: dict[str, tuple[dict, list[tuple[str, dict]]] | None] = {}
+        self._cancelled: set[str] = set()
         self._status: dict[str, dict] = {
             k: {'kind': k, 'state': 'idle', 'started': None, 'finished': None, 'error': None, 'queued': False}
             for k in JOB_KINDS
@@ -341,6 +358,22 @@ class Jobs:
         self._threads[kind] = thread
         thread.start()
         return thread
+
+    def cancel(self, kind: str) -> dict:
+        """Kill the running `kind` job (its whole process group) and drop its queued follow-up; the run
+        is recorded as failed with error "cancelled". LookupError when nothing of that kind runs."""
+        if kind not in JOB_KINDS:
+            raise ValueError(f'unknown job kind {kind!r}')
+        with self._lock:
+            thread = self._threads.get(kind)
+            if self._status[kind]['state'] not in ('running', 'waiting') or thread is None or not thread.is_alive():
+                raise LookupError(f'no {kind} job is running')
+            self._cancelled.add(kind)
+            self._queued.pop(kind, None)
+            self._status[kind].update({'state': 'failed', 'finished': _now(), 'error': 'cancelled', 'queued': False})
+            self._write(kind)
+        log.info('%s job cancelled (killed=%s)', kind, terminate(kind))
+        return self.status()[kind]
 
     def status(self) -> dict[str, dict]:
         with self._lock:
@@ -401,6 +434,13 @@ class Jobs:
         tmp.write_text(json.dumps(self._status[kind], ensure_ascii=False, indent=1))
         tmp.replace(path)
 
+    def _pop_cancelled(self, kind: str) -> bool:
+        with self._lock:
+            if kind not in self._cancelled:
+                return False
+            self._cancelled.discard(kind)
+            return True
+
     def _set(self, kind: str, **fields: object) -> None:
         with self._lock:
             self._status[kind].update(fields)
@@ -441,8 +481,14 @@ class Jobs:
                 log.info('%s job started %s', kind, opts)
                 self.runner(kind, opts, log_path)
         except Exception as exc:
+            if self._pop_cancelled(kind):
+                self._set(kind, state='failed', finished=_now(), error='cancelled')
+                return False
             log.exception('%s job failed', kind)
             self._set(kind, state='failed', finished=_now(), error=str(exc))
+            return False
+        if self._pop_cancelled(kind):  # killed but the CLI still exited 0 (or a non-subprocess runner)
+            self._set(kind, state='failed', finished=_now(), error='cancelled')
             return False
         self._set(kind, state='done', finished=_now(), error=None)
         log.info('%s job done', kind)

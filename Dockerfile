@@ -9,6 +9,9 @@ ARG GID=1000
 ARG NODE_VERSION=24.19.0
 ARG CODEX_VERSION=0.148.0
 ARG PI_VERSION=0.84.2
+# Host commit the image was built from (scripts/deploy.sh passes it); read back via `make status`.
+ARG GIT_REV=unknown
+LABEL git.rev=$GIT_REV
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates unzip git bubblewrap \
