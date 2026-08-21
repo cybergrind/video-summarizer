@@ -28,6 +28,8 @@ data class ManifestItem(
     val published: String? = null,
     /** full publication instant (ISO-8601, UTC) when the server knows it; null on old servers or day-only data. */
     @SerialName("published_at") val publishedAt: String? = null,
+    /** when the item entered the server queue (the curator run's start, ISO-8601 UTC); null on old servers. */
+    @SerialName("added_at") val addedAt: String? = null,
     /** effective curator priority, lower = more important; null when the curator has not ranked the item. */
     val priority: Int? = null,
     /** false while the server has only transcribed/assessed the item; summary_url/transcript_url may 404 then. Absent = true (old servers). */

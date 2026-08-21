@@ -76,8 +76,8 @@ audio ask (`kind=ask`, no video).
   (compact count "64k"/"1.2M" + bar relative to the most-viewed item in the queue); header shows
   "N h M min unplayed", last sync time, pending event count; Sync button with per-step progress.
   **Sort** bar: priority (default, the server's order) · rating (highest first, unrated last) · age (newest first,
-  unknown date last) · added (most recently synced onto the phone first; `Item.addedAt` is stamped on the first sync
-  that delivers an id, Room v11, rows older than that sort last); tapping the active mode reverses it
+  unknown date last) · added (server queue time, newest first: `Item.addedAt` = the manifest's `added_at`, the curator
+  run's start; a server without it falls back to the first sync that delivered the id; Room v11, rows without a time sort last); tapping the active mode reverses it
   (unranked/unrated/undated stay last). The choice is persisted (`Settings.queueSort`) and drives the list, the
   playlist and the Continue card alike (`logic/Sort.kt`). The list keeps its scroll position across player/settings
   visits and sync refreshes (`LazyListState` lives in the view model); a sort change scrolls to the new top once the

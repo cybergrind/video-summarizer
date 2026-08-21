@@ -33,7 +33,7 @@ from video_summarizer.feedback import (
     validate_event,
 )
 from video_summarizer.jobs import JOB_KINDS, Jobs, schedule
-from video_summarizer.nav import build_nav, list_dir, published_at
+from video_summarizer.nav import build_nav, list_dir, published_at, run_started
 from video_summarizer.pipeline import process
 from video_summarizer.segments import duration_of, load_segments, normalize, user_segments
 from video_summarizer.summarize import looks_like_html
@@ -174,7 +174,9 @@ def _manifest_item(out_root: Path, run_dir: Path, events: list[dict] | None = No
     optional: `summarized` is False until a valid summary.html exists (a stale
     invalid one counts as not summarized). `priority` is the effective priority
     (assessed if present, else the ranker's); `ranker_priority` is the original.
-    `segments` = segments.json plus the listener's own `ad_mark` spans (source `user`)."""
+    `segments` = segments.json plus the listener's own `ad_mark` spans (source `user`).
+    `added_at` = when the item entered the queue: the curator run's start (ISO-8601 UTC,
+    derived from the run dir, so it is stable across restarts and shared by the run's items)."""
     summary, meta, audio = run_dir / SUMMARY_HTML, run_dir / META_NAME, run_dir / AUDIO_NAME
     if not (meta.is_file() and audio.is_file()):
         return None
@@ -211,6 +213,7 @@ def _manifest_item(out_root: Path, run_dir: Path, events: list[dict] | None = No
         'views': curator.get('view_count'),
         'published': curator.get('upload_date') or info.get('upload_date'),
         'published_at': published_at(curator, info),
+        'added_at': datetime.fromtimestamp(run_started(run_dir.parent), UTC).strftime('%Y-%m-%dT%H:%M:%SZ'),
         'duration': duration,
         'bytes': audio.stat().st_size,
         'audio_url': f'/out/{path}/{AUDIO_NAME}',

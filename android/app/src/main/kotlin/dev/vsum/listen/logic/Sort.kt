@@ -33,7 +33,7 @@ fun queueComparator(sort: QueueSort): Comparator<Item> = when (sort.mode) {
     SortMode.RATING -> compareBy<Item, Int?>(primary(!sort.reversed)) { it.rating }.then(priorityComparator(false))
     // newest first (reverse: oldest first) by the full instant when known, else the upload day at 00:00 UTC; unknown last either way
     SortMode.AGE -> compareBy<Item, Instant?>(primary(!sort.reversed)) { publishedInstant(it.published, it.publishedAt) }.then(priorityComparator(false))
-    // most recently synced onto the phone first (reverse: oldest first); rows from before addedAt existed ("") last either way
+    // newest in the server queue first (reverse: oldest first); rows without addedAt ("") last either way
     SortMode.ADDED -> compareBy<Item, String?>(primary(!sort.reversed)) { it.addedAt.ifEmpty { null } }.then(priorityComparator(false))
 }
 

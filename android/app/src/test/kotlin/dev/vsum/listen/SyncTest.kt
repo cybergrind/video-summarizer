@@ -469,6 +469,7 @@ class SyncTest {
 
     @Test
     fun mergeKeepsFirstAddedAtAcrossResyncs() {
+        // old servers (no added_at): the first local sighting sticks across re-syncs
         val t1 = java.time.Instant.parse("2026-08-20T10:00:00Z")
         val t2 = java.time.Instant.parse("2026-08-21T09:00:00Z")
         val first = mergeManifest(emptyList(), parseManifest(manifest("a")), now = t1)
@@ -476,5 +477,22 @@ class SyncTest {
         val again = mergeManifest(first, parseManifest(manifest("a", "b")), now = t2).associateBy { it.id }
         assertEquals("2026-08-20T10:00:00Z", again["a"]!!.addedAt)   // the first sighting sticks
         assertEquals("2026-08-21T09:00:00Z", again["b"]!!.addedAt)   // a new id is stamped with this sync's time
+    }
+
+    @Test
+    fun serverAddedAtOverridesLocalStamp() {
+        val t1 = java.time.Instant.parse("2026-08-20T10:00:00Z")
+        val t2 = java.time.Instant.parse("2026-08-21T09:00:00Z")
+        // rows stamped by the phone on an earlier sync get corrected to the server's queue time
+        val stamped = mergeManifest(emptyList(), parseManifest(manifest("a", "b")), now = t1)
+        assertEquals("2026-08-20T10:00:00Z", stamped.first { it.id == "a" }.addedAt)
+        val withServer = manifest("a", "b").replace(""""id":"a"""", """"id":"a","added_at":"2026-08-18T06:30:00Z"""")
+        val merged = mergeManifest(stamped, parseManifest(withServer), now = t2).associateBy { it.id }
+        assertEquals("2026-08-18T06:30:00Z", merged["a"]!!.addedAt)   // server value wins over the local stamp
+        assertEquals("2026-08-20T10:00:00Z", merged["b"]!!.addedAt)   // no server value: the local stamp is kept
+        // a brand-new id with a server value takes it, not the sync time
+        val fresh = mergeManifest(emptyList(), parseManifest(withServer), now = t2).associateBy { it.id }
+        assertEquals("2026-08-18T06:30:00Z", fresh["a"]!!.addedAt)
+        assertEquals("2026-08-21T09:00:00Z", fresh["b"]!!.addedAt)
     }
 }

@@ -110,8 +110,9 @@ def _duration(run_dir: Path) -> float | None:
         return None
 
 
-def _started(run: Path) -> float:
-    """When a run was launched: directory birth time if the FS has it, else its oldest entry."""
+def run_started(run: Path) -> float:
+    """When a run was launched (= when its items entered the queue): directory birth time if the FS
+    has it, else its oldest entry. Shared by the nav (`started`) and the manifest (`added_at`)."""
     st = run.stat()
     birth = getattr(st, 'st_birthtime', None)
     if birth:
@@ -195,7 +196,7 @@ def build_nav(out_root: Path, processing: set[str], title_of) -> dict:
                     'name': run.name,
                     'path': run.relative_to(out_root).as_posix(),
                     'date': _iso(run.stat().st_mtime),
-                    'started': _iso(_started(run)),
+                    'started': _iso(run_started(run)),
                     'digest': (run / DIGEST_HTML).relative_to(out_root).as_posix() if digest.is_file() else None,
                     'files': files,
                     'items': items,

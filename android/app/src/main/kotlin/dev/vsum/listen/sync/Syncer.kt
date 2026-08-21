@@ -31,7 +31,7 @@ data class SyncResult(
 const val ONE_GB = 1024L * 1024 * 1024
 const val VERDICT_SKIP = "skip"
 
-/** Merge a fresh manifest into local rows: server fields win, local files/playback state are kept; a new id is stamped addedAt = [now]. */
+/** Merge a fresh manifest into local rows: server fields win, local files/playback state are kept; addedAt is the server's queue time when it sends one (overwriting any phone stamp), else the first local sighting ([now] for a new id). */
 fun mergeManifest(local: List<Item>, manifest: List<ManifestItem>, now: Instant = Instant.now()): List<Item> {
     val byId = local.associateBy { it.id }
     val addedNow = now.toString()
@@ -58,7 +58,7 @@ fun mergeManifest(local: List<Item>, manifest: List<ManifestItem>, now: Instant 
             tags = old?.tags ?: "", disputed = old?.disputed ?: false,
             reasonTags = listJson(m.reasonTags), assessTags = listJson(m.assessTags), overlaps = listJson(m.overlaps), links = listJson(m.links),
             segments = segmentsJson(m.segments),
-            addedAt = old?.addedAt ?: addedNow,
+            addedAt = m.addedAt ?: old?.addedAt?.takeIf { it.isNotBlank() } ?: addedNow,
         )
     }
 }

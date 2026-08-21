@@ -1264,3 +1264,33 @@ def test_duplicate_ask_within_24h_is_closed_not_researched(out_root: Path):
     _wait_for(lambda: len(calls) > n)
     jobs.wait(3)
     assert calls[n] == ('curate', {'fast': True, 'ask': 'Rust io_uring'})
+
+
+def test_manifest_added_at_is_run_start_shared_by_run_and_equal_to_nav_started(out_root: Path):
+    import os
+    import time
+    from datetime import UTC, datetime
+
+    old = _make_agent_item(out_root, '2026-08-20-aaaa', 'o1')
+    _make_agent_item(out_root, '2026-08-21-bbbb', 'n1')
+    _make_agent_item(out_root, '2026-08-21-bbbb', 'n2')
+    # the old run's dir and entries were created yesterday; a later rewrite of one file must not move it
+    t_old = time.time() - 86400
+    for p in [old.parent, old, *old.iterdir()]:
+        os.utime(p, (t_old, t_old))
+    client = TestClient(create_app(out_root))
+    items = {i['id']: i for i in client.get('/api/manifest').json()}
+    assert all('added_at' in i for i in items.values())
+    assert items['n1']['added_at'] == items['n2']['added_at']  # one run, one queue time
+    if getattr(os.stat(old.parent), 'st_birthtime', None) is None:  # utime cannot back-date a birthtime
+        assert items['o1']['added_at'] < items['n1']['added_at']
+    assert items['o1']['added_at'].endswith('Z')  # ISO-8601 UTC
+    # agrees with the nav's run "started" (local ISO, no offset)
+    by_name = {r['name']: r for r in client.get('/api/nav').json()['runs']}
+    for run, vid in (('2026-08-20-aaaa', 'o1'), ('2026-08-21-bbbb', 'n1')):
+        nav_ts = datetime.fromisoformat(by_name[run]['started']).timestamp()
+        api_ts = datetime.strptime(items[vid]['added_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=UTC).timestamp()
+        assert api_ts == nav_ts
+    # stable: a second app instance (restart) derives the same value from the files
+    again = {i['id']: i for i in TestClient(create_app(out_root)).get('/api/manifest').json()}
+    assert again['o1']['added_at'] == items['o1']['added_at']
