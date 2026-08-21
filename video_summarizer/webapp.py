@@ -227,8 +227,9 @@ def _manifest_item(out_root: Path, run_dir: Path, events: list[dict] | None = No
 
 def list_manifest(out_root: Path) -> list[dict]:
     """Items under out/agents/*/*/ with meta + audio (summary optional, see
-    `summarized`), minus finished/skipped ones, joined with the latest progress
-    position and note texts. Newest run first; within a run, directory order."""
+    `summarized`), minus finished/skipped ones and curator rejections (assess verdict
+    `skip`, unless the user disputed it), joined with the latest progress position and
+    note texts. Newest run first; within a run, directory order."""
     agents = out_root / AGENTS_DIR
     if not agents.is_dir():
         return []
@@ -240,6 +241,9 @@ def list_manifest(out_root: Path) -> list[dict]:
         for run_dir in sorted(d for d in run.iterdir() if d.is_dir()):
             item = _manifest_item(out_root, run_dir, events)
             if item is None or item['id'] in retired:
+                continue
+            # an assess-step rejection is never served; a dispute (latest finished|skip|dispute) puts it back
+            if item['verdict'] == 'skip' and not (item['id'] in states and states[item['id']].disputed):
                 continue
             item['position_s'] = positions.get(item['id'], 0)
             item['notes'] = notes.get(item['id'], [])

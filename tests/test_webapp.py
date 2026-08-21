@@ -1294,3 +1294,41 @@ def test_manifest_added_at_is_run_start_shared_by_run_and_equal_to_nav_started(o
     # stable: a second app instance (restart) derives the same value from the files
     again = {i['id']: i for i in TestClient(create_app(out_root)).get('/api/manifest').json()}
     assert again['o1']['added_at'] == items['o1']['added_at']
+
+
+def test_manifest_never_serves_curator_verdict_skip_items(out_root: Path):
+    """An assess-step rejection (curator verdict=skip) is never served, unless the user disputed it."""
+    _make_agent_item(out_root, 'r1', 'rej-x')
+    _make_agent_item(out_root, 'r1', 'dis-y')
+    _make_agent_item(out_root, 'r1', 'keep-z')
+    for name in ('rej-x', 'dis-y'):
+        (out_root / 'agents' / 'r1' / name / 'curator.json').write_text(
+            json.dumps({'priority': 2, 'assessed': {'verdict': 'skip', 'priority': 9, 'reason': 'old news'}})
+        )
+    client = TestClient(create_app(out_root))
+    assert [i['id'] for i in client.get('/api/manifest').json()] == ['keep']
+    dispute = {
+        'id': 'e1',
+        'ts': '2026-08-20T10:00:00Z',
+        'video': 'dis',
+        'device': 'pixel',
+        'type': 'dispute',
+        'verdict': 'skip',
+    }
+    assert client.post('/api/feedback/events', json=[dispute]).status_code == 200
+    assert [i['id'] for i in client.get('/api/manifest').json()] == ['dis', 'keep']
+
+
+def test_manifest_drops_item_once_skip_event_is_pushed_and_state_is_retired(out_root: Path):
+    from video_summarizer.feedback import effective_state
+
+    _make_agent_item(out_root, 'r1', 'abc-x')
+    client = TestClient(create_app(out_root))
+    assert [i['id'] for i in client.get('/api/manifest').json()] == ['abc']
+    skip = {'id': 'e1', 'ts': '2026-08-20T10:00:00Z', 'video': 'abc', 'device': 'pixel', 'type': 'skip'}
+    assert client.post('/api/feedback/events', json=[skip]).status_code == 200
+    assert client.get('/api/manifest').json() == []
+    st = effective_state(client.get('/api/feedback/events').json())['abc']
+    assert st.retired
+    assert st.status == 'skip'
+    assert st.exposure == 'skipped'
