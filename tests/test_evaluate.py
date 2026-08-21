@@ -188,3 +188,31 @@ def test_proposed_rule_round_trips_into_prefilter(out_root: Path, tmp_path: Path
     ]
     kept = sources.prefilter(cands, vault, set(), (vault / 'rules.md').read_text(), set())
     assert [c.id for c in kept] == ['x2']
+
+
+def test_skip_rate_top10_per_run_and_summary_line(out_root: Path, capsys):
+    _run(
+        out_root,
+        '2026-08-20-bbbb',
+        [{'id': v, 'priority': i + 1} for i, v in enumerate(['g', 'h', 'i', 'j'])],
+        {v: {'priority': i + 1, 'channel': 'X', 'sources': ['ytrec']} for i, v in enumerate(['g', 'h', 'i', 'j'])},
+    )
+    events = [_ev('20', 'g', 'skip'), _ev('21', 'h', 'skip'), _ev('22', 'i', 'finished')]
+    with (out_root / 'feedback' / 'events.jsonl').open('a') as fh:
+        fh.write(''.join(json.dumps(e) + '\n' for e in events))
+
+    rows = evaluate.load_rows(out_root)
+    # run aaaa: judged a..e, skipped d -> 1/5; run bbbb: judged g,h,i, skipped g,h -> 2/3
+    assert evaluate.skip_rate([r for r in rows if r['run'] == '2026-08-19-aaaa'], top=10) == pytest.approx(1 / 5)
+    assert evaluate.skip_rate([r for r in rows if r['run'] == '2026-08-19-aaaa'], top=3) == pytest.approx(0.0)
+    assert evaluate.skip_rate([], top=10) is None
+    m = evaluate.metrics(rows, top=5)
+    assert m['skip_rate_top10'] == pytest.approx(3 / 8)
+    assert m['per_run']['2026-08-19-aaaa']['skip_rate_top10'] == pytest.approx(1 / 5)
+    assert m['per_run']['2026-08-20-bbbb']['skip_rate_top10'] == pytest.approx(2 / 3)
+
+    evaluate.main(['--out', str(out_root)])
+    out = capsys.readouterr().out
+    assert 'skip-rate@10 last two runs: 2026-08-19-aaaa=0.20 2026-08-20-bbbb=0.67' in out
+    page = next((out_root / 'eval').glob('*.html')).read_text()
+    assert 'skip-rate@10' in page

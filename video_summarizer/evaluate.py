@@ -5,6 +5,7 @@ assessment verdict) is joined with rating / finished / skip / tag events, then:
 
   spearman        rank correlation of ranker priority vs rating (no scipy; average ranks for ties)
   top-N precision share of the top-N picks the listener judged that were rated >= 7 or finished
+  skip-rate@10    share of the judged top-10 picks the listener skipped (overall and per run; lower is better)
   per source / per research agent / per verdict precision tables
   proposed rules  e.g. tag `clickbait` x3 from one channel -> `- never channel: <slug>` (never auto-applied)
 
@@ -151,6 +152,12 @@ def _precision(rows: list[dict]) -> dict:
     return {'judged': len(judged), 'good': good, 'precision': good / len(judged) if judged else None}
 
 
+def skip_rate(rows: list[dict], top: int = 10) -> float | None:
+    """skipped / judged among picks with priority <= `top`; None when none of them was judged."""
+    judged = [r for r in rows if r['judged'] and r['priority'] is not None and r['priority'] <= top]
+    return sum(1 for r in judged if r['skipped']) / len(judged) if judged else None
+
+
 def metrics(rows: list[dict], top: int = 5) -> dict:
     rated = [r for r in rows if r['rating'] is not None and r['priority'] is not None]
     top_rows = [r for r in rows if r['priority'] is not None and r['priority'] <= top]
@@ -175,6 +182,7 @@ def metrics(rows: list[dict], top: int = 5) -> dict:
             'picks': len(rr),
             **_precision(rr),
             'spearman': spearman([r['priority'] for r in rated_run], [r['rating'] for r in rated_run]),
+            'skip_rate_top10': skip_rate(rr, 10),
         }
     top_p = _precision(top_rows)
     return {
@@ -186,6 +194,7 @@ def metrics(rows: list[dict], top: int = 5) -> dict:
         'top_judged': top_p['judged'],
         'top_good': top_p['good'],
         'top_precision': top_p['precision'],
+        'skip_rate_top10': skip_rate(rows, 10),
         'per_source': {s: _precision(v) for s, v in sorted(per_source.items())},
         'per_agent': {a: _precision(v) for a, v in sorted(per_agent.items())},
         'per_verdict': dict(sorted(per_verdict.items())),
@@ -308,6 +317,7 @@ def render_report(m: dict, rows: list[dict], rules: list[str], rr: dict | None, 
             _fmt(m['top_precision']),
             f'{m["top_good"]}/{m["top_judged"]} judged top picks good',
         ),
+        ('skip-rate@10', _fmt(m['skip_rate_top10']), 'skipped share of judged top-10 picks (lower is better)'),
         ('Picks', str(m['picks']), f'{m["judged"]} judged'),
     ]
     tile_html = ''.join(
@@ -316,7 +326,15 @@ def render_report(m: dict, rows: list[dict], rules: list[str], rr: dict | None, 
     )
     verdict_rows = [[e(k), str(v['judged']), str(v['good']), str(v['unjudged'])] for k, v in m['per_verdict'].items()]
     run_rows = [
-        [e(k), str(v['picks']), str(v['judged']), str(v['good']), _fmt(v['precision']), _fmt(v['spearman'])]
+        [
+            e(k),
+            str(v['picks']),
+            str(v['judged']),
+            str(v['good']),
+            _fmt(v['precision']),
+            _fmt(v['spearman']),
+            _fmt(v['skip_rate_top10']),
+        ]
         for k, v in m['per_run'].items()
     ]
     pick_rows = [
@@ -373,7 +391,7 @@ th{{color:var(--mut);font-weight:600}}
 finishes, skips and tags. "Good" = rated ≥ {GOOD_RATING} or finished (an explicit rating wins).
 Judged = rated, finished or skipped.</p>
 <div class=tiles>{tile_html}</div>
-<h2>Per run</h2>{_table(['run', 'picks', 'judged', 'good', 'precision', 'spearman'], run_rows)}
+<h2>Per run</h2>{_table(['run', 'picks', 'judged', 'good', 'precision', 'spearman', 'skip-rate@10'], run_rows)}
 <h2>Per source</h2>{_table(['source', 'judged', 'good', 'precision'], _prec_rows(m['per_source']))}
 <h2>Per research agent</h2>{_table(['agent', 'judged', 'good', 'precision'], _prec_rows(m['per_agent']))}
 <h2>Per assessment verdict</h2>{_table(['verdict', 'judged', 'good', 'unjudged'], verdict_rows)}
@@ -390,6 +408,12 @@ def print_summary(m: dict, rules: list[str], rr: dict | None) -> None:
     print(f'picks {m["picks"]}  judged {m["judged"]}  rated {m["rated"]}')
     print(f'spearman(priority, rating) {_fmt(m["spearman"])}   (negative = ranker agrees with you)')
     print(f'top-{m["top"]} precision {_fmt(m["top_precision"])}  ({m["top_good"]}/{m["top_judged"]} judged)')
+    last_two = list(m['per_run'].items())[-2:]
+    print(
+        'skip-rate@10 last two runs: '
+        + (' '.join(f'{run}={_fmt(v["skip_rate_top10"])}' for run, v in last_two) or '—')
+        + f'  (overall {_fmt(m["skip_rate_top10"])}; lower is better)'
+    )
     for title, table in (('source', m['per_source']), ('research agent', m['per_agent'])):
         print(f'{title:<16}{"judged":>7}{"good":>6}{"prec":>7}')
         for k, v in table.items():

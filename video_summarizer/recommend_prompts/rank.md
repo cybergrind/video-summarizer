@@ -8,7 +8,8 @@ liked/disliked examples, open asks, and a history-derived profile.
 
 ## Candidates
 One per line: id | published (ISO timestamp, or the upload day) | age (hours/days since
-publication, `?` = unknown) | minutes | views | channel | title | src=<source tags> | evidence.
+publication, `?` = unknown) | minutes | views | channel | title | src=<source tags> | evidence |
+channel-stats (the channel's finished/skipped/early-skip counts in the knowledge base, when known).
 Source tags: `ytrec`/`ytsubs` (YouTube feeds), `rss:<channel>`, `trusted:<channel>`,
 `backcatalog:<channel>`, `related:<id>`, `search:<profile-area>` (this week's YouTube search for
 a profile interest area), `research:<agent>` (an agent found it on the open
@@ -21,6 +22,11 @@ Produce a JSON array, ordered by priority (best first). Rank, do not filter: a l
 step fills the time budget and applies per-channel caps, so it needs a deep, varied ranking,
 not a shortlist. Rules:
 - Use ONLY ids that appear above. Never invent ids.
+- Only languages {langs}; a title in any other language (German, French, …) is junk — leave it out.
+- Lines under "Rules from your notes" are absolute like rules.md: e.g. low-effort/AI-generated
+  content and videos that open with the obvious go to the bottom or out.
+- channel-stats with 0 finished and ≥2 skips: rank that channel's items in the bottom third
+  unless the title clearly differs from what was skipped.
 - Include every candidate that is not clearly junk — aim to return at least two thirds of the
   list. Leave out only music, shorts, reaction filler, clickbait with no substance, and
   re-tellings of videos already in the knowledge base (`below-level` / `second-hand` items may
