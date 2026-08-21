@@ -4,6 +4,7 @@ services:
     image: video-summarizer
     user: '1000:1000'
     restart: always
+    init: true  # reap zombies left by killed job process groups (see jobs.py)
     command:
       - vsum-web
       - --whisper-model

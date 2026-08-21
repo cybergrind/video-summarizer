@@ -1,4 +1,7 @@
 import json
+import os
+import socket
+import subprocess
 import threading
 import time
 from datetime import date, datetime
@@ -231,3 +234,80 @@ def test_then_accepts_a_list_chain(tmp_path: Path):
     jobs.submit('research', then=[('reconcile', {'fail': True}), ('curate', {})])
     jobs.wait(3)
     assert calls == [('research', {}), ('reconcile', {'fail': True})]
+
+
+def test_lock_file_carries_pid_and_started(tmp_path: Path):
+    lock = tmp_path / 'jobs' / 'curate.lock'
+    with job_lock(tmp_path, 'curate'):
+        info = json.loads(lock.read_text())
+        assert info['pid'] == os.getpid()
+        assert info['host'] == socket.gethostname()
+        assert datetime.fromisoformat(info['started']).tzinfo is not None
+    assert lock.exists()
+    assert lock.read_text() == ''  # truncated on release: a sentinel, the flock is the mutex
+
+
+def test_runner_times_out_and_marks_failed(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(jobs_mod, 'MAX_AGE', {**jobs_mod.MAX_AGE, 'curate': 0.3})
+    monkeypatch.setattr(jobs_mod, 'command', lambda kind, opts, out_root: ['sh', '-c', 'echo $$; sleep 5'])
+    jobs = Jobs(tmp_path, runner=jobs_mod.subprocess_runner(tmp_path))
+    t0 = time.monotonic()
+    jobs.submit('curate')
+    jobs.wait(5)
+    assert time.monotonic() - t0 < 4
+    status = jobs.status()['curate']
+    assert status['state'] == 'failed'
+    assert 'timed out after 0.3 s' in status['error']
+    # the process group is gone and the lock is released
+    pid = int((tmp_path / 'jobs' / 'curate.log').read_text().splitlines()[1])
+    _wait(lambda: not _alive(pid))
+    with job_lock(tmp_path, 'curate', block=False):
+        pass
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        return os.waitpid(pid, os.WNOHANG) == (0, 0)  # a zombie child counts as dead once reaped
+    except ChildProcessError:
+        return True
+
+
+def test_status_reports_stale_when_pid_dead(tmp_path: Path, monkeypatch):
+    release = threading.Event()
+    jobs = Jobs(tmp_path, runner=lambda kind, opts, log: release.wait(3))
+    jobs.submit('curate')
+    _wait(lambda: jobs.status()['curate']['state'] == 'running')
+    st = jobs.status()['curate']
+    assert st['stale'] is False
+    assert st['max_age_s'] == 90 * 60
+    lock = tmp_path / 'jobs' / 'curate.lock'
+    info = json.loads(lock.read_text())
+    dead = subprocess.run(['sh', '-c', 'echo $$'], capture_output=True, text=True, check=True).stdout.strip()
+    lock.write_text(json.dumps({**info, 'pid': int(dead)}))
+    assert jobs.status()['curate']['stale'] is True
+    lock.write_text(json.dumps(info))
+    assert jobs.status()['curate']['stale'] is False
+    monkeypatch.setattr(jobs_mod, 'MAX_AGE', {**jobs_mod.MAX_AGE, 'curate': 0})
+    assert jobs.status()['curate']['stale'] is True  # older than the kind's max age
+    release.set()
+    jobs.wait(3)
+    assert jobs.status()['curate']['stale'] is False  # only a running job can be stale
+    assert jobs.status()['research']['stale'] is False
+
+
+def test_running_status_becomes_failed_on_startup(tmp_path: Path):
+    path = tmp_path / 'jobs' / 'research.json'
+    path.parent.mkdir()
+    path.write_text(json.dumps({'kind': 'research', 'state': 'running', 'started': '2026-08-21T10:00:00+00:00'}))
+    st = Jobs(tmp_path).status()['research']
+    assert st['state'] == 'failed'
+    assert st['error'] == 'server restarted'
+    assert st['started'] == '2026-08-21T10:00:00+00:00'
+    assert st['finished']
+    assert json.loads(path.read_text())['state'] == 'failed'

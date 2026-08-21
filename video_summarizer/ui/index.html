@@ -487,7 +487,8 @@ async function loadJobs() {
   let j; try { j = await (await fetch('/api/jobs', { cache: 'no-store' })).json(); } catch { return; }
   const part = k => { const s = j[k] || {}; const busy = ['running', 'waiting'].includes(s.state);
     const extra = busy && s.progress ? ` — ${s.progress.slice(0, 60)}` : s.state === 'failed' && s.error ? ` — ${s.error.slice(0, 60)}` : '';
-    return `<span class="${busy ? 'busy' : ''}">${k}: ${s.state || 'idle'}${s.queued ? ' +1' : ''}${esc(extra)}</span>`; };
+    const state = s.stale ? 'stale' : (s.state || 'idle');  // stale: running on disk, but no live holder / too old
+    return `<span class="${busy ? 'busy' : ''}">${k}: ${state}${s.queued ? ' +1' : ''}${esc(extra)}</span>`; };
   $('#jobs').innerHTML = ['research', 'curate'].map(part).join(' · ');
 }
 // on narrow screens, choosing something closes the drawer

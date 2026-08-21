@@ -83,27 +83,33 @@ def build_brief(out_root: Path, target: Path) -> str:
     open_asks = [a for a in asks(load_events(out_root)) if a['status'] != 'done']
     research = _research_rows(kb)
     profile = (kb / 'profile.md').read_text() if (kb / 'profile.md').is_file() else ''
-    return (PROMPTS / 'brief.md').read_text().format(
-        topics='\n'.join(_topic_lines(kb)) or '- (none)',
-        aliases='\n'.join(f'- {k} -> {v}' for k, v in sorted(overlay['aliases'].items())) or '- (none)',
-        notes='\n'.join(
-            f'- {slug}: {n["summary"]}' + (f' (research: {", ".join(n["research"])})' if n['research'] else '')
-            for slug, n in sorted(overlay['topic_notes'].items())
+    return (
+        (PROMPTS / 'brief.md')
+        .read_text()
+        .format(
+            topics='\n'.join(_topic_lines(kb)) or '- (none)',
+            aliases='\n'.join(f'- {k} -> {v}' for k, v in sorted(overlay['aliases'].items())) or '- (none)',
+            notes='\n'.join(
+                f'- {slug}: {n["summary"]}' + (f' (research: {", ".join(n["research"])})' if n['research'] else '')
+                for slug, n in sorted(overlay['topic_notes'].items())
+            )
+            or '- (none)',
+            profile_overlay='\n'.join(
+                f'- {key} {p["topic"]}: {p["why"]}'
+                for key in ('want_more', 'done_with')
+                for p in overlay['profile'][key]
+            )
+            or '- (none)',
+            asks='\n'.join(f'- {a["id"]} · {a["date"]} · {a["text"]}' for a in open_asks) or '- (none)',
+            research='\n'.join(
+                f'- {r["stem"]} · {r["kind"]} · [{", ".join(r["topics"])}] · {r["question"]}'
+                + (f' (ask {r["ask"]})' if r['ask'] else '')
+                for r in research
+            )
+            or '- (none)',
+            profile=profile.strip() or '(empty)',
+            target=target.resolve(),
         )
-        or '- (none)',
-        profile_overlay='\n'.join(
-            f'- {key} {p["topic"]}: {p["why"]}' for key in ('want_more', 'done_with') for p in overlay['profile'][key]
-        )
-        or '- (none)',
-        asks='\n'.join(f'- {a["id"]} · {a["date"]} · {a["text"]}' for a in open_asks) or '- (none)',
-        research='\n'.join(
-            f'- {r["stem"]} · {r["kind"]} · [{", ".join(r["topics"])}] · {r["question"]}'
-            + (f' (ask {r["ask"]})' if r['ask'] else '')
-            for r in research
-        )
-        or '- (none)',
-        profile=profile.strip() or '(empty)',
-        target=target.resolve(),
     )
 
 

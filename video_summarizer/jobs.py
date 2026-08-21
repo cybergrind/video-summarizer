@@ -6,6 +6,12 @@ One job at a time per kind; a submit while the kind is running queues exactly on
 shared with the CLI entry points, so a manual run and the server never overlap; the server waits
 for the lock, the CLI refuses to start (`JobBusy`). Status lives in `out/jobs/<kind>.json`, the
 job's output in `out/jobs/<kind>.log`. Jobs run the CLI as a subprocess (crashes stay isolated).
+
+The lock file is a sentinel, not a liveness signal: the flock is the real mutex. While held it
+carries `{"pid","host","started"}` of the holder (for `status()['stale']` and humans), and it is
+truncated on release but never deleted. Subprocesses run in their own session and are killed
+(process group: SIGTERM, 5 s, SIGKILL) after MAX_AGE[kind] seconds. A `running` status found on
+disk at startup belongs to a dead server and is rewritten to `failed` ("server restarted").
 """
 
 import contextlib
@@ -13,6 +19,8 @@ import fcntl
 import json
 import logging
 import os
+import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -35,6 +43,8 @@ MODULES = {
     'reconcile': 'video_summarizer.kb',
 }
 SUBCOMMAND = {'research': 'run', 'reconcile': 'reconcile'}
+MAX_AGE: dict[str, float] = {'curate': 90 * 60, 'research': 30 * 60, 'reconcile': 20 * 60}  # seconds per kind
+KILL_GRACE_S = 5
 
 # (kind, opts, log path) -> None; raises on failure.
 Runner = Callable[[str, dict, Path], None]
@@ -61,9 +71,32 @@ def job_lock(out_root: Path, kind: str, block: bool = True) -> Iterator[None]:
         except BlockingIOError as exc:
             raise JobBusy(f'another {kind} run is in progress ({lock})') from exc
         try:
+            fh.truncate(0)
+            fh.write(json.dumps({'pid': os.getpid(), 'host': socket.gethostname(), 'started': _now()}))
+            fh.flush()
             yield
         finally:
+            fh.truncate(0)
             fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def lock_info(out_root: Path, kind: str) -> dict:
+    """The holder sentinel written by job_lock, {} when free / unreadable."""
+    try:
+        data = json.loads((out_root / JOBS_DIR / f'{kind}.lock').read_text())
+    except json.JSONDecodeError, OSError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def command(kind: str, opts: dict, out_root: Path = Path('out')) -> list[str]:
@@ -82,19 +115,41 @@ def command(kind: str, opts: dict, out_root: Path = Path('out')) -> list[str]:
 
 
 def subprocess_runner(out_root: Path) -> Runner:
-    """Default runner: the CLI as a subprocess, stdout+stderr appended to the job log."""
+    """Default runner: the CLI as a subprocess (own session), stdout+stderr appended to the job log;
+    the whole process group is killed after MAX_AGE[kind] seconds."""
 
     def run(kind: str, opts: dict, log_path: Path) -> None:
         cmd = command(kind, opts, out_root)
         env = {**os.environ, LOCK_HELD_ENV: kind}
+        max_age = MAX_AGE[kind]
         with log_path.open('w') as fh:
             fh.write(f'$ {" ".join(cmd)}\n')
             fh.flush()
-            code = subprocess.call(cmd, stdout=fh, stderr=subprocess.STDOUT, env=env, stdin=subprocess.DEVNULL)
+            proc = subprocess.Popen(
+                cmd, stdout=fh, stderr=subprocess.STDOUT, env=env, stdin=subprocess.DEVNULL, start_new_session=True
+            )
+            try:
+                code = proc.wait(timeout=max_age)
+            except subprocess.TimeoutExpired:
+                _kill_group(proc)
+                fh.write(f'\n[killed: timed out after {max_age:g} s]\n')
+                raise RuntimeError(f'{kind} timed out after {max_age:g} s; see {log_path}') from None
         if code != 0:
             raise RuntimeError(f'{kind} failed (exit {code}); see {log_path}')
 
     return run
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """SIGTERM the child's process group, wait KILL_GRACE_S, then SIGKILL it."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, sig)
+        try:
+            proc.wait(timeout=KILL_GRACE_S)
+            return
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def counts(out_root: Path, kind: str) -> dict:
@@ -172,6 +227,17 @@ class Jobs:
             saved = self._read(k)
             if saved.get('state') in ('done', 'failed'):
                 self._status[k].update({x: saved.get(x) for x in ('state', 'started', 'finished', 'error', 'opts')})
+            elif saved.get('state') in ('running', 'waiting'):  # left by a server that died mid-run
+                self._status[k].update(
+                    {
+                        'state': 'failed',
+                        'started': saved.get('started'),
+                        'finished': _now(),
+                        'error': 'server restarted',
+                        'opts': saved.get('opts'),
+                    }
+                )
+                self._write(k)
 
     # -- public ----------------------------------------------------------------------------------
 
@@ -209,6 +275,8 @@ class Jobs:
             snapshot = {k: dict(v) for k, v in self._status.items()}
         for kind, st in snapshot.items():
             st['progress'] = _tail(self._path(kind, 'log')) if st['state'] in ('running', 'done', 'failed') else ''
+            st['max_age_s'] = MAX_AGE[kind]
+            st['stale'] = st['state'] == 'running' and self._stale(kind, st)
             try:
                 st['counts'] = counts(self.out_root, kind)
             except OSError:
@@ -229,6 +297,19 @@ class Jobs:
                 return
 
     # -- internals -------------------------------------------------------------------------------
+
+    def _stale(self, kind: str, st: dict) -> bool:
+        """A running job whose lock holder is not this live server, or that is older than its max age."""
+        info = lock_info(self.out_root, kind)
+        pid = info.get('pid')
+        if isinstance(pid, int) and (pid != os.getpid() or not pid_alive(pid)):
+            return True
+        started = info.get('started') or st.get('started')
+        try:
+            age = (datetime.now(UTC) - datetime.fromisoformat(started)).total_seconds()
+        except TypeError, ValueError:
+            return False
+        return age > MAX_AGE[kind]
 
     def _path(self, kind: str, ext: str) -> Path:
         return self.out_root / JOBS_DIR / f'{kind}.{ext}'

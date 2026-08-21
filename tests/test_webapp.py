@@ -908,6 +908,8 @@ def test_jobs_endpoints_start_report_and_queue(out_root: Path):
     assert status['curate']['state'] == 'done'
     assert status['research']['state'] == 'done'
     assert 'counts' in status['curate']
+    assert status['curate']['stale'] is False
+    assert status['curate']['max_age_s'] == 90 * 60
     assert client.post('/api/jobs/nope').status_code == 404
     assert client.post('/api/jobs/curate', json={'hours': 'x'}).status_code == 422
 

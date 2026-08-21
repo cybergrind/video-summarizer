@@ -66,7 +66,8 @@ video_summarizer/
   segments.py        # segments.json (sponsor/selfpromo/... ranges): SponsorBlock hash-prefix API + LLM fallback; vsum-segments backfill|show
   segments_prompt.md # the ad-segment prompt over the timestamped transcript
   jobs.py            # single-flight background jobs curate|research|reconcile: out/jobs/<kind>.{lock,json,log}, queued follow-up,
-                     #   `then` chains (research -> reconcile -> curate), schedules (reconcile then curate)
+                     #   `then` chains (research -> reconcile -> curate), schedules (reconcile then curate); lock sentinel
+                     #   {pid,host,started}, MAX_AGE per kind (process-group kill), status stale flag, running->failed on restart
   webapp.py          # vsum-web: FastAPI API, /api/manifest, /api/feedback/events|audio (whisper worker), /api/jobs, --curate-at/--curate-every
   nav.py             # /api/nav tree (Mine / Runs) and safe /api/ls listing
   ui/index.html      # the single-file web UI (vanilla JS, hash-routed)
