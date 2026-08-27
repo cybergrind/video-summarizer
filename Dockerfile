@@ -9,10 +9,6 @@ ARG GID=1000
 ARG NODE_VERSION=24.19.0
 ARG CODEX_VERSION=0.148.0
 ARG PI_VERSION=0.84.2
-# Host commit the image was built from (scripts/deploy.sh passes it); read back via `make status`.
-ARG GIT_REV=unknown
-LABEL git.rev=$GIT_REV
-
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates unzip git bubblewrap \
     && rm -rf /var/lib/apt/lists/*
@@ -58,3 +54,8 @@ EXPOSE 8101
 # Call the venv entrypoint directly: `uv run` would re-sync against uv.lock at
 # every start, which needs network (and index credentials) the container lacks.
 CMD ["vsum-web"]
+
+# Host commit the image was built from (scripts/deploy.sh passes it); read back via `make status`.
+# Last so a new commit does not invalidate the layer cache above (deploys rebuild in seconds).
+ARG GIT_REV=unknown
+LABEL git.rev=$GIT_REV
