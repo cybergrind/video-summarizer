@@ -225,18 +225,49 @@ def _manifest_item(out_root: Path, run_dir: Path, events: list[dict] | None = No
     }
 
 
-def list_manifest(out_root: Path) -> list[dict]:
+# Shelf life of manifest items: the phone mirrors the manifest, so retiring an item here
+# frees its audio on the phone on the next sync (the app evicts rows that left the manifest).
+# News-flavoured items go stale fastest; anything the listener started or disputed is kept.
+# On top of the TTLs a byte budget drops the oldest runs, so the mirrored audio always fits
+# the app's 5 GB default storage cap with headroom for transcripts and summaries.
+NEWS_TTL_DAYS = 3
+TTL_DAYS = 14
+MAX_MANIFEST_BYTES = 4 * 1024**3
+NEWS_TOPIC_RE = re.compile(r'news|politic|geopolit|war|sport')
+NEWS_TAG = 'significant-news'
+RUN_DATE_RE = re.compile(r'\d{4}-\d{2}-\d{2}')
+
+
+def _is_news(item: dict) -> bool:
+    """News-flavoured: a newsy topic slug, or the ranker/assessor tagged it significant-news."""
+    topic = item['topic'] or ''
+    return bool(NEWS_TOPIC_RE.search(topic)) or NEWS_TAG in (*item['reason_tags'], *item['assess_tags'])
+
+
+def _expired(item: dict, run_name: str, now: datetime) -> bool:
+    """Past its shelf life, by the run date in the run dir name (undated runs never expire)."""
+    match = RUN_DATE_RE.match(run_name)
+    if match is None:
+        return False
+    run_day = datetime.strptime(match.group(), '%Y-%m-%d').replace(tzinfo=UTC)
+    return now - run_day > timedelta(days=NEWS_TTL_DAYS if _is_news(item) else TTL_DAYS)
+
+
+def list_manifest(out_root: Path, now: datetime | None = None) -> list[dict]:
     """Items under out/agents/*/*/ with meta + audio (summary optional, see
-    `summarized`), minus finished/skipped ones and curator rejections (assess verdict
-    `skip`, unless the user disputed it), joined with the latest progress position and
-    note texts. Newest run first; within a run, directory order."""
+    `summarized`), minus finished/skipped ones, curator rejections (assess verdict
+    `skip`, unless the user disputed it), and retired ones (past their TTL or beyond
+    MAX_MANIFEST_BYTES, unless started or disputed), joined with the latest progress
+    position and note texts. Newest run first; within a run, directory order."""
     agents = out_root / AGENTS_DIR
     if not agents.is_dir():
         return []
+    now = now or datetime.now(UTC)
     events = load_events(out_root)
     retired, positions, notes = retired_ids(events), latest_positions(events), notes_by_video(events)
     states = effective_state(events)
     items = []
+    kept_bytes = 0
     for run in sorted((d for d in agents.iterdir() if d.is_dir()), key=lambda d: d.name, reverse=True):
         for run_dir in sorted(d for d in run.iterdir() if d.is_dir()):
             item = _manifest_item(out_root, run_dir, events)
@@ -245,6 +276,11 @@ def list_manifest(out_root: Path) -> list[dict]:
             # an assess-step rejection is never served; a dispute (latest finished|skip|dispute) puts it back
             if item['verdict'] == 'skip' and not (item['id'] in states and states[item['id']].disputed):
                 continue
+            # age out stale items so the phone evicts their audio; started/disputed ones stay until acted on
+            pinned = positions.get(item['id'], 0) > 0 or (item['id'] in states and states[item['id']].disputed)
+            if not pinned and (_expired(item, run.name, now) or kept_bytes + item['bytes'] > MAX_MANIFEST_BYTES):
+                continue
+            kept_bytes += item['bytes']
             item['position_s'] = positions.get(item['id'], 0)
             item['notes'] = notes.get(item['id'], [])
             # the effective rating (any device), so a reinstalled / second phone can sort by it too

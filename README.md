@@ -308,8 +308,14 @@ verdict, `topic`, `reason_tags`, `links` (the ranker's vault evidence),
 `published_at` (full ISO-8601 UTC instant — from yt-dlp's `timestamp` or the
 RSS `<published>`; when only the day is known it is that day at 00:00 UTC, so
 ages can then read up to 24 h too old), minus items you finished or skipped (a later `dispute` brings an
-item back; see **Feedback**); the Android app in `android/` syncs from it and posts
-feedback events (see below). The digest (`digest.html`) shows topic and tags
+item back; see **Feedback**). Items also age out: news-flavoured picks (topic slug
+matching `news|politic|geopolit|war|sport`, or the `significant-news` tag) leave the
+manifest 3 days after their run, everything else after 14, and beyond a 4 GiB total
+the oldest runs are dropped too — except items you started or disputed, which stay
+until finished/skipped (`NEWS_TTL_DAYS` / `TTL_DAYS` / `MAX_MANIFEST_BYTES` in
+`webapp.py`). The phone mirrors the manifest and evicts audio of rows that left it,
+so this keeps the app inside its 5 GB storage cap. The Android app in `android/`
+syncs from it and posts feedback events (see below). The digest (`digest.html`) shows topic and tags
 per pick, a "From your asks" section and **proposed rules** (see below). See `android/README.md`,
 `guides/listen-queue-plan.html` and `guides/discovery-design.html` for the design.
 

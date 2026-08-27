@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -286,6 +287,53 @@ def test_manifest_excludes_finished_and_skipped(out_root: Path):
 
     ids = [i['id'] for i in client.get('/api/manifest?device=pixel').json()]
     assert ids == ['keep']
+
+
+NOW = datetime(2026, 8, 27, 12, 0, tzinfo=UTC)
+
+
+def test_manifest_retires_stale_items_news_first(out_root: Path):
+    from video_summarizer.feedback import append_events
+
+    def item(run: str, name: str, curator: dict) -> None:
+        run_dir = _make_agent_item(out_root, run, name)
+        (run_dir / 'curator.json').write_text(json.dumps(curator))
+
+    item('2026-08-26-aaaa', 'freshnews-x', {'topic': 'us-politics-news'})  # 1 day old news: kept
+    item('2026-08-23-bbbb', 'oldnews-x', {'topic': 'ukraine-war'})  # 4 days: past the 3-day news TTL
+    item('2026-08-23-bbbb', 'tagged-x', {'topic': 'linux', 'reason_tags': ['significant-news']})  # tag counts as news
+    item('2026-08-23-bbbb', 'evergreen-x', {'topic': 'rust-async'})  # 4 days, not news: kept
+    item('2026-08-10-cccc', 'ancient-x', {'topic': 'rust-async'})  # 17 days: past the 14-day default TTL
+    item('2026-08-10-cccc', 'started-x', {'topic': 'ukraine-war'})  # old news, but started: pinned
+    progress = {'id': 'p1', 'ts': '2026-08-25T10:00:00Z', 'video': 'started', 'device': 'pixel', 'type': 'progress'}
+    append_events(out_root, [{**progress, 'pos_s': 30}])
+
+    ids = {i['id'] for i in list_manifest(out_root, now=NOW)}
+    assert ids == {'freshnews', 'evergreen', 'started'}
+
+
+def test_manifest_undated_runs_never_expire(out_root: Path):
+    _make_agent_item(out_root, 'r1', 'abc-x')
+    assert [i['id'] for i in list_manifest(out_root, now=NOW)] == ['abc']
+
+
+def test_manifest_byte_budget_drops_oldest_runs(out_root: Path, monkeypatch: pytest.MonkeyPatch):
+    from video_summarizer import webapp
+    from video_summarizer.feedback import append_events
+
+    _make_agent_item(out_root, '2026-08-27-aaaa', 'new-x', audio=b'123456')
+    _make_agent_item(out_root, '2026-08-26-bbbb', 'mid-x', audio=b'123456')
+    _make_agent_item(out_root, '2026-08-25-cccc', 'old-x', audio=b'123456')
+    _make_agent_item(out_root, '2026-08-25-cccc', 'pin-x', audio=b'123456')
+    append_events(
+        out_root,
+        [{'id': 'p1', 'ts': '2026-08-26T10:00:00Z', 'video': 'pin', 'device': 'pixel', 'type': 'progress', 'pos_s': 5}],
+    )
+    monkeypatch.setattr(webapp, 'MAX_MANIFEST_BYTES', 13)
+
+    # newest runs fill the budget (6 + 6 bytes); 'old' does not fit, 'pin' is started so it stays anyway
+    ids = {i['id'] for i in list_manifest(out_root, now=NOW)}
+    assert ids == {'new', 'mid', 'pin'}
 
 
 def test_manifest_position_from_latest_progress(out_root: Path):
