@@ -15,8 +15,14 @@ docker compose build
 
 step "2/6 keep the current image as video-summarizer:prev"
 if prev_image=$(docker inspect -f '{{.Image}}' "$(container_id)" 2>/dev/null) && [[ -n "$prev_image" ]]; then
-  docker tag "$prev_image" video-summarizer:prev
-  echo "tagged $prev_image as video-summarizer:prev"
+  if docker tag "$prev_image" video-summarizer:prev 2>/dev/null; then
+    echo "tagged $prev_image as video-summarizer:prev"
+  else
+    # a long-running container can outlive its image (untagged by a rebuild, then pruned):
+    # snapshot the container itself so the rollback image exists either way
+    docker commit "$(container_id)" video-summarizer:prev >/dev/null
+    echo "image $prev_image is gone: committed the running container as video-summarizer:prev"
+  fi
 else
   echo "no running container: nothing to tag"
 fi
