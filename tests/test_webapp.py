@@ -808,7 +808,7 @@ def test_manifest_and_nav_expose_reason_tags_topic_explore(out_root: Path):
             }
         )
     )
-    item = list_manifest(out_root)[0]
+    item = list_manifest(out_root, now=NOW)[0]
     assert item['topic'] == 'rust-async'
     assert item['reason_tags'] == ['matches-profile', 'explore']
     assert item['explore'] is True
@@ -822,7 +822,7 @@ def test_manifest_and_nav_expose_reason_tags_topic_explore(out_root: Path):
     assert nav_item['topic'] == 'rust-async'
     # defaults stay additive/backward compatible
     (run_dir / 'curator.json').write_text('{"priority": 2}')
-    item = list_manifest(out_root)[0]
+    item = list_manifest(out_root, now=NOW)[0]
     assert item['reason_tags'] == []
     assert item['links'] == []
     assert build_nav(out_root, set(), lambda d: 'T')['runs'][0]['items'][0]['links'] == []
@@ -1065,7 +1065,7 @@ def test_manifest_reason_is_ask_tag_for_ask_driven_pick(out_root: Path):
     )
     other = _make_agent_item(out_root, '2026-08-21-ab', 'x2')
     (other / 'curator.json').write_text(json.dumps({'reason': 'plain', 'priority': 2}))
-    items = {i['id']: i for i in list_manifest(out_root)}
+    items = {i['id']: i for i in list_manifest(out_root, now=NOW)}
     assert items['x1']['reason'] == 'ask:2026-08-21-find-new'
     assert items['x1']['ranker_reason'] == 'ranker says'
     assert items['x1']['reason_tag'] == 'ask:2026-08-21-find-new'

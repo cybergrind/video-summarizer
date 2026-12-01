@@ -4,7 +4,7 @@ version = '0.1.0'
 description = 'Download a video, transcribe it, and produce a structured HTML summary'
 authors = [{ name = 'github.com/cybergrind' }]
 license = { text = 'Apache-2.0' }
-requires-python = '>=3.14'
+requires-python = '==3.14.*'  # onnxruntime (via faster-whisper) has no cp315 wheels yet
 dependencies = [
   # yt-dlp is NOT a dependency on purpose: download.py runs `uvx yt-dlp@latest`
   # so every invocation uses the newest release (old ones get 403'd by YouTube).

@@ -84,6 +84,8 @@ video_summarizer/
   recommend_prompts/ # profile.md, rank.md, assess.md
   research_prompts/  # brief.md (one brief for every research agent)
   _run.py            # shared subprocess helper
+.agents/skills/      # agent skills (Codex/Gemini/Copilot read this); .claude/skills is a symlink to it —
+                     #   add new skills here, never inside .claude/
 android/             # Kotlin/Compose listen-queue app (see android/README.md)
 guides/              # never committed: discovery-design.html, listen-queue-plan.html, playbook, reviews, handoff.md
 tests/               # pytest (test_claims, test_download, test_evaluate, test_feedback, test_jobs, test_kb, test_recommend,

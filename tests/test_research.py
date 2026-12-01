@@ -1,5 +1,5 @@
 import json
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -266,7 +266,15 @@ def test_close_asks_cli_closes_researched_and_old_asks(tmp_path: Path, capsys):
             'type': 'ask',
             'text': 'thread per core runtimes',
         },
-        {'id': 'ask-2', 'ts': '2026-08-20T10:00:00Z', 'video': None, 'device': 'p', 'type': 'ask', 'text': 'fresh ask'},
+        # relative to the real clock: the CLI has no `now`, and a fixed date eventually passes 48 h
+        {
+            'id': 'ask-2',
+            'ts': (datetime.now(UTC) - timedelta(hours=1)).isoformat(timespec='seconds'),
+            'video': None,
+            'device': 'p',
+            'type': 'ask',
+            'text': 'fresh ask',
+        },
         {
             'id': 'ask-3',
             'ts': '2020-01-01T10:00:00Z',
